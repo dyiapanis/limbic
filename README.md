@@ -54,14 +54,7 @@ hermes limbic setup   # pre-downloads the ~1GB ONNX models with progress
 
 First `remember()` also triggers the same download lazily — `Downloading models…` appears in chat — but `setup` pre-warms with a bar so the first use is instant.
 
-**2 — Enable** (if not using the catalog installer) — in `~/.hermes/profiles/<name>/config.yaml`:
-
-```yaml
-memory:
-  provider: limbic            # activates Limbic as the memory provider
-  memory_enabled: false       # disables the built-in MEMORY.md store
-  user_profile_enabled: false # disables the built-in USER.md store
-```
+**2 — Enable** (if not using the catalog installer) — one block in the profile's `config.yaml`; see [Configuration › Activation](#activation).
 
 **3 — Verify:**
 
@@ -71,7 +64,33 @@ hermes limbic status        # shows storage, embedding, entity_extraction
 
 The agent now has `remember(content)` and `recall(query)`. No indexing, no server. `setup` already enables entity extraction (English) — no extra step for single-language use.
 
-**Multilingual** defaults to English (`en`). To add more:
+---
+
+## Configuration
+
+One optional file per Hermes profile: `limbic.yaml` in the profile directory (`~/.hermes/profiles/<name>/limbic.yaml`), with a plugin-shipped default as fallback. Everything below has working defaults.
+
+### Activation
+
+If not using the catalog installer, enable Limbic in the profile's `config.yaml`:
+
+```yaml
+memory:
+  provider: limbic            # activates Limbic as the memory provider
+  memory_enabled: false       # disables the built-in MEMORY.md store
+  user_profile_enabled: false # disables the built-in USER.md store
+```
+
+### Bounds
+
+`limbic.yaml` sets environmental bounds; the system adapts within them:
+
+```yaml
+languages: [en]    # language support, comma-separated
+facts_per_turn: 20 # max facts surfaced per turn
+```
+
+Multilingual defaults to English (`en`). To add more:
 
 ```bash
 hermes limbic languages              # lists available, marks current with *
@@ -79,36 +98,18 @@ hermes limbic languages --set it     # saves + auto-downloads with progress
 hermes limbic languages --set en,it  # multiple — lowest common set for multi-user
 ```
 
-When no model is present, `status` shows `entity_extraction: disabled` and memory still works; the next `remember()` will prompt `Downloading models…` in chat. Single config `languages` covers all users in the profile.
+When no model is present, `status` shows `entity_extraction: disabled` and memory still works; the next `remember()` prompts `Downloading models…` in chat. A single `languages` config covers all users in the profile.
 
-Config file `limbic.yaml` is optional (defaults in [Configuration](#configuration)).
-
----
-
-## Configuration
-
-Each profile has a `limbic.yaml` that sets environmental bounds. The system adapts within these limits:
-
-```yaml
-languages: [en] #language support, separate by comma
-facts_per_turn: 20 #max facts surfaced per turn
-```
-
----
-
-## Multi-User Mode
+### Multi-user mode
 
 **How isolated should memory be?** Pick the weakest boundary that solves your problem:
 
 - **Separate Hermes profiles** — hard isolation, different DBs and agents. Use for different products, tenants, or users who must never share context.
-- **One profile + `users.yaml`** — one agent, one store, a separate memory bucket per user: what you store and recall is always attributed to the person speaking. The manifest adds display names and guardian semantics (a guardian may write into a ward's scope; others may not) — and its shape is the same whether there are two users or twenty.
+- **One profile + a users manifest** — one agent, one store, a separate memory bucket per user: what you store and recall is always attributed to the person speaking. The manifest adds display names and guardian semantics (a guardian may write into a ward's scope; others may not) — and its shape is the same whether there are two users or twenty.
 
-Without the manifest the same isolation still happens: every platform account that talks to the agent gets its own bucket, keyed by their full platform ID (`@grace:hs1` ≠ `@grace42:evil.org`; a single user simply sees one bucket). Adding the manifest later is purely additive — buckets resolve per `user_id`, never per configuration edit.
+Without a manifest the same isolation still happens: every platform account that talks to the agent gets its own bucket, keyed by their full platform ID (`@grace:hs1` ≠ `@grace42:evil.org`; a single user simply sees one bucket). Adding one later is purely additive — buckets resolve per `user_id`, never per configuration edit.
 
-Enable multi-user mode in `limbic.yaml` with an inline `users:` block — one
-config file per deployment (identity only; limbic reads `display_name`,
-`scope`, `platform_ids`, `guardians`; roles are ignored here, see
-access-control):
+Enable multi-user mode with an inline `users:` block in `limbic.yaml` — one config file per deployment (identity only; limbic reads `display_name`, `scope`, `platform_ids`, `guardians`; roles are ignored, see access-control):
 
 ```yaml
 # limbic.yaml
@@ -128,38 +129,15 @@ users:
       matrix: "@bob:example.org"
 ```
 
-Alternatively, copy the shipped example next to the plugin code (or set
-`users_manifest:` in `limbic.yaml` to any path) — the file layer remains
-honoured for existing deployments, with the inline block taking precedence:
-
-```bash
-cp ~/.hermes/plugins/limbic/users.yaml.example \
-   ~/.hermes/plugins/limbic/users.yaml
-```
-
 Nouns defined:
 
-- `platform_ids` — every chat-platform account that belongs to one person;
-  all of them resolve to the same memory bucket
-- `scope` — a coarse audience tag carried by the memory record (e.g. `adult`,
-  `child`). It labels records injected into context; it is **not** an access
-  control and does not gate tools by itself
-- `guardians` — other users who may *write into* this user's scope (e.g. a
-  parent for a child); everyone else stays in their own bucket
+- `platform_ids` — every chat-platform account that belongs to one person; all of them resolve to the same memory bucket
+- `scope` — a coarse audience tag carried by the memory record (e.g. `adult`, `child`). It labels records injected into context; it is **not** an access control and does not gate tools by itself
+- `guardians` — other users who may *write into* this user's scope (e.g. a parent for a child); everyone else stays in their own bucket
 
-The file is deployment-private (gitignored); `users.yaml.example` ships in
-its place. Per-profile overrides: `$HERMES_HOME/users.yaml` beats the plugin
-directory copy. Other plugins may read the same manifest for their own
-identity needs (workspace delivery routing, credential prefixes) — it is the
-one identity file in the stack.
+Identity is guarded in depth: the memory boundary refuses ids that are room-shaped or host-minted (18+ character opaque ids and `!`-room ids), and re-attributes any raw id that resolves in the manifest. Short opaque ids in single-user bare mode still become their own bucket (no manifest to resolve against) — add the `users:` block for strict attribution. Resolving unregistered ids to a person, `os_uid:` mapping for local peers, and fail-closed unmapped homes are stack-level guarantees (Hermes host lane), not plugin claims.
 
-Identity is guarded in depth: the memory boundary refuses ids that are
-room-shaped or host-minted (18+ character opaque ids and `!`-room ids), and
-re-attributes any raw id that resolves in the manifest. Short opaque ids in
-single-user bare mode still become their own bucket (no manifest to resolve
-against) — add `users.yaml` for strict attribution. Resolving unregistered
-ids to a person, `os_uid:` mapping for local peers, and fail-closed unmapped
-homes are stack-level guarantees (Hermes host lane), not plugin claims.
+Existing deployments may keep a `users.yaml` file instead of the inline block (the shipped `users.yaml.example` shows the shape; `users_manifest:` in `limbic.yaml` overrides the path; `$HERMES_HOME/users.yaml` takes precedence per-profile) — the inline block always wins when both are present.
 
 ---
 
@@ -181,28 +159,12 @@ hermes limbic entities --gc             # sweep junk/orphan entities (dry run; a
 
 ### Deleting or correcting a wrong fact
 
-When a memory is wrong, the fix depends on why it is wrong. Two paths,
-by intent:
+When a memory is wrong, the fix depends on why it is wrong. Two paths, by intent:
 
-- **The fact was wrong from the start** (a misheard name, a bad extraction):
-  remove it by ID — `hermes limbic export <user_id>` lists fact IDs,
-  `hermes limbic forget-fact <fact_id> --user <user_id>` deletes it (the
-  ownership check refuses another user's fact). Every deletion, on every
-  path, writes a hash-only tombstone receipt — proof of what was removed,
-  never a copy of the content itself.
-- **The world changed** (a newer value supersedes an old one): just store the
-  correction. Write-time NLI links the pair, the old fact's trust is
-  penalised, and recall prefers the correction whenever both are relevant
-  to the query. The fade is still gradual — trust dynamics and maturation
-  (~a week at the default curve) — but the correction wins from the day
-  it is stored, not after the week.
+- **The fact was wrong from the start** (a misheard name, a bad extraction): remove it by ID — `hermes limbic export <user_id>` lists fact IDs, `hermes limbic forget-fact <fact_id> --user <user_id>` deletes it (the ownership check refuses another user's fact). Every deletion, on every path, writes a hash-only tombstone receipt — proof of what was removed, never a copy of the content itself.
+- **The world changed** (a newer value supersedes an old one): just store the correction. Write-time NLI links the pair, the old fact's trust is penalised, and recall prefers the correction whenever both are relevant to the query. The fade is still gradual — trust dynamics and maturation (~a week at the default curve) — but the correction wins from the day it is stored, not after the week.
 
-**When a plugin upgrade changes the bundled embedder, reindexing is
-required.** Limbic ships its embedding model, and the store records which
-embedder produced its vectors (the embedder stamp). If an upgrade ships a
-different bundled model, `status` and `stats` report `stale_embedder: true`,
-retrieval quality is degraded, and one command realigns the store (run on the
-host where Hermes is installed — the script imports Hermes core):
+**When a plugin upgrade changes the bundled embedder, reindexing is required.** Limbic ships its embedding model, and the store records which embedder produced its vectors (the embedder stamp). If an upgrade ships a different bundled model, `status` and `stats` report `stale_embedder: true`, retrieval quality is degraded, and one command realigns the store (run on the host where Hermes is installed — the script imports Hermes core):
 
 ```bash
 python3 ~/.hermes/plugins/limbic/reindex.py --agent <profile-name>
@@ -224,4 +186,3 @@ Hermes Agent runs at 1 GB RAM / 1 CPU / 500 MB disk. Limbic adds:
 - **CPU (shared):** 2 cores recommended. Embedding is ~17–19 ms int8 ONNX on CPU (measured on a minimalist non-GPU server); the NLI gate runs at write time only. No GPU.
 
 See SPEC.md §Performance budget / §Scale projections for measured numbers.
-
