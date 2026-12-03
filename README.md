@@ -30,6 +30,7 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 - Similar memories compete — newer ones supersede older ones, older ones can block similar new ones
 - Use keeps a memory alive, recall resets its decay clock, and reinforcement lifts its trust, so what matters rises while what does not fades.
 - A background sweep marks memories that have faded beyond recall and removes them after a review window (7 days) — being recalled during that window saves them.
+- Memories are attributed to each user in multi-user setups
 - If nothing relevant exists for a query, recall says so (`no_confident_match`) rather than guessing
 - Relevance thresholds and decay rates tune themselves from use
 - Maturity is handled atomically by SQLite triggers
