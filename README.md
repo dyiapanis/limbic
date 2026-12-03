@@ -9,7 +9,7 @@
   <a href="https://github.com/dyiapanis/limbic/blob/main/LICENSE"><img src="https://img.shields.io/github/license/dyiapanis/limbic" alt="license" valign="middle"></a>&nbsp;
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python" valign="middle"></a>&nbsp;
   <a href="https://github.com/dyiapanis/limbic/actions/workflows/tests.yml"><img src="https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20Windows-informational" alt="platforms" valign="middle"></a>&nbsp;
-  <a href="https://hermes-agent.nousresearch.com/marketplace/limbic"><img src="https://img.shields.io/badge/hermes-plugin%20marketplace-8A2BE2" alt="hermes" valign="middle"></a>
+  <a href="https://hermes-agent.nousresearch.com/marketplace/limbic"><img src="https://img.shields.io/badge/hermes-plugin%20catalog-8A2BE2" alt="hermes" valign="middle"></a>
 </p>
 
 ---
