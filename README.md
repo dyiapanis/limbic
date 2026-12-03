@@ -28,11 +28,9 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 **What it does:**
 - New memories start quiet and become easier to recall the more they're used
 - Similar memories compete — newer ones supersede older ones, older ones can block similar new ones
-- Novel facts get a trust boost; familiar ones don't
-- Corrections update trust without ever editing the stored fact — and never below a floor (0.30 default), so a bad edit can't erase a memory
 - Use keeps a memory alive, recall resets its decay clock, and reinforcement lifts its trust, so what matters rises while what does not fades.
 - A background sweep marks memories that have faded beyond recall and removes them after a review window (7 days) — being recalled during that window saves them.
-- Every memory is attributed to whoever said it: raw platform, room or host-minted ids are refused at the boundary, not minted into junk buckets
+- Memories are attributed to each user in multi-user setups
 - If nothing relevant exists for a query, recall says so (`no_confident_match`) rather than guessing
 - Relevance thresholds and decay rates tune themselves from use
 - Maturity is handled atomically by SQLite triggers
