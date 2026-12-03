@@ -38,8 +38,6 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 
 ## Quick Start
 
-**Platforms:** Linux, macOS and Windows, CI-tested on all three. On Windows the model cache lives at `%USERPROFILE%\.cache\limbic`, and cross-process lock files are a POSIX feature — absent there, so the store initialises lock-free (WAL mode still protects the single-writer, single-user case). All dependencies ship prebuilt wheels for all three platforms; nothing to compile. One interpreter requirement: `sqlite-vec` loads through SQLite's loadable-extension API, so the Python must be built with `--enable-loadable-sqlite-extensions` — Hermes ships such a build, as do most Linux distributions, but python.org's macOS installers do not.
-
 **1 — Install** from the Hermes catalog:
 
 ```bash
@@ -58,6 +56,13 @@ hermes limbic status        # shows storage, embedding, entity_extraction
 ```
 
 The agent now has `remember(content)` and `recall(query)`. No indexing, no server. `setup` already enables entity extraction (English) — no extra step for single-language use.
+
+**Notes:**
+
+- Linux, macOS and Windows; CI-tested on all three.
+- On Windows the model cache lives at `%USERPROFILE%\.cache\limbic`, and cross-process lock files are a POSIX feature — absent there, so the store initialises lock-free (WAL mode still protects the single-writer, single-user case).
+- All dependencies ship prebuilt wheels for all three platforms; nothing to compile.
+- One interpreter requirement: `sqlite-vec` loads through SQLite's loadable-extension API, so the Python must be built with `--enable-loadable-sqlite-extensions` — Hermes ships such a build, as do most Linux distributions, but python.org's macOS installers do not.
 
 ---
 
