@@ -28,7 +28,7 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 **What it does:**
 - Accumulates salient memories through use
 - Recalls memories by meaning and relevance
-- Applies salience dynamically through use so that memory remains relevant
+- Adjusts salience dynamically so that memory remains relevant
 - Atrophies and purges stale memories
 - Attributes memories to a user in multi-user setups
 
