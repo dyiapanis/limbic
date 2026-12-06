@@ -693,7 +693,13 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
-            return {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            # Ceiling contradiction (R2): dedup ONLY the write. Owner order
+            # 2026-12-06 stripped telemetry — no evidence record ships; the
+            # bare flag still rides the return.
+            out = {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            if scan["contradicted_ids"]:
+                out["contradicted_ids"] = scan["contradicted_ids"]
+            return out
         contradicted_ids = scan["contradicted_ids"]
 
         # Bayesian surprise — how novel is this fact? Archive-provenance facts
@@ -752,7 +758,12 @@ class LimbicMemoryProvider(MemoryProvider):
         exist yet, which is the sibling exclusion).
 
         The flow runs NLI at every similarity band above 0.60 and branches
-        on the label:
+        on the label. A cosine ceiling precedes the NLI: at ≥ 0.95 the
+        embedding has already answered "same memory" — the band where the
+        cross-encoder is least trustworthy — so the write is treated as a
+        duplicate of the closest existing fact regardless of the NLI label
+        (a contradiction there only flags the dedup return). The NLI stays
+        the arbiter for the 0.60→0.95 bands:
 
           contradiction → store correction + penalise old fact's trust
           entailment    → consistent — no penalty (store new fact normally)
@@ -761,12 +772,17 @@ class LimbicMemoryProvider(MemoryProvider):
             >0.70  → deduplicate (same topic, not related = redundant)
             >0.60  → no action (related but distinct — store normally)
 
-        Contradictions are NEVER deduplicated. Penalties on pre-existing
+        Contradictions are NEVER deduplicated inside the 0.60→0.95 band.
+        Penalties on pre-existing
         facts are applied immediately (same semantics as this path always
         had); the return carries the decision about the CANDIDATE only:
             {"decision": "store"} — "contradicted_ids" to link once the
                                     candidate has a fact_id
-            {"decision": "dedup"} — candidate redundant; "dedup_fact_id"
+            {"decision": "dedup"} — candidate redundant; "dedup_fact_id";
+                                    a ceiling pair may also carry
+                                    "contradicted_ids" as a bare flag —
+                                    no link pair exists (contradictions
+                                    JOIN two real facts)
         """
         should_deduplicate = False
         dedup_fact_id = None
@@ -787,6 +803,46 @@ class LimbicMemoryProvider(MemoryProvider):
 
             if similarity <= 0.60:
                 continue  # too dissimilar — no action
+
+            # Cosine ceiling (audit F3): at ≥ 0.95 the embedding has already
+            # answered "same memory" — the band where the cross-encoder is
+            # least trustworthy — and duplicate pairs (cosine 0.978) were
+            # stored for months because the NLI label outranked cosine. The
+            # write dedups against the closest fact at or above 0.95 before
+            # the NLI is consulted. One classify() is still spent: a
+            # contradiction verdict PLUS an explicit correction cue demotes
+            # the corrected fact (owner ruling 2026-12-06 — corrections
+            # demote everywhere); a bare verdict changes nothing, because
+            # near-identical text is the cross-encoder's least reliable
+            # band and the same verdict below 0.95 already carries its own
+            # penalty path. NLI stays sovereign in the 0.60→0.95 bands.
+            if similarity >= 0.95:
+                should_deduplicate = True
+                dedup_fact_id = existing["fact_id"]
+                if self._nli and existing_content:
+                    if self._nli.classify(existing_content, content) == "contradiction":
+                        contradicted_ids.append(existing["fact_id"])
+                        if cued_correction and self._trust is not None:
+                            # Same dock as the sub-ceiling correction band:
+                            # floor-limited, and min() never raises an
+                            # already-lower fact. The correction WORDING, not
+                            # the bare label, is the demote trigger here.
+                            new_trust = max(
+                                min(old_trust, self._trust.correction_floor_value()),
+                                old_trust - self._trust.correction_penalty_value(),
+                            )
+                            self._storage.update(existing["fact_id"], trust_score=new_trust)
+                            self._check_organic_atrophy(
+                                existing["fact_id"], new_trust,
+                                existing.get("last_retrieved"),
+                                created_at=existing.get("created_at"),
+                            )
+                            logger.info(
+                                "limbic: cosine-ceiling correction demotes fact %d "
+                                "trust %.2f → %.2f (similarity %.2f)",
+                                existing["fact_id"], old_trust, new_trust, similarity,
+                            )
+                break
 
             # Run NLI for all bands above 0.60. The NLI model is noisy on
             # unrelated pairs (probed: benign pairs mislabelled contradiction),

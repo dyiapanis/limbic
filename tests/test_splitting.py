@@ -344,15 +344,15 @@ def test_sibling_exemption_near_identical_sections_both_land(tmp_path):
     assert s.get(b)["trust_score"] == 0.5
     assert b in _vec_rows_in_index(p._storage)          # second sibling stored
 
-    # counterfactual: the PLAIN sequential path on the same pair docks the
-    # first sibling (neutral >0.85 → interference) — the split path did not.
+    # counterfactual: the PLAIN sequential path on the same pair (cosine
+    # 0.99 ≥ 0.95) now hits the cosine ceiling — one retained, nothing docked
     p2 = _mk_provider(tmp_path / "plain")
     p2.remember(sec, user_id="grace")
-    p2.remember(near, user_id="grace")
-    assert p2._storage.export_user("grace")["fact_count"] == 2
-    rows = p2._storage.export_user("grace")["facts"]
-    first = min(r["fact_id"] for r in rows)
-    assert p2._storage.get(first)["trust_score"] < 0.5  # docked by the plain path
+    out2 = p2.remember(near, user_id="grace")
+    assert out2["status"] == "deduplicated"
+    assert p2._storage.export_user("grace")["fact_count"] == 1
+    kept = p2._storage.export_user("grace")["facts"][0]
+    assert kept["trust_score"] == 0.5  # the ceiling retires the write untouched
     p._storage.close()
     p2._storage.close()
 
