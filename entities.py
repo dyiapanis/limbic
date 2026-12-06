@@ -60,7 +60,7 @@ _HAS_DIGIT = re.compile(r"\d")
 # such rows past the old filter (23% of entities) — slash lists ("a|b|c"),
 # path-like strings ("~/.password-store/."), env-var names
 # ("FASTMAIL_MCP_TOKEN"), dotted file names ("bws_cache.json"), bare handles
-# ("@Demetri"), 6+ digit runs, hex/long tokens, dangling fragments
+# ("@handle"), 6+ digit runs, hex/long tokens, dangling fragments
 # ("non-", "MacBook Pro:"). These never graph-link a useful coordinate.
 # Discriminator (review R3): a Matrix MXID `@user:server` is a legitimate
 # identifier per the identity fallback rules and is NEVER junk; a bare

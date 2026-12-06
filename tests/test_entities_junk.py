@@ -94,7 +94,7 @@ def test_technical_token_classes_are_junk():
     # strings, env-var names, bare handles, snake identifiers, 6+ digit
     # runs, hex/long tokens, dangling fragments, quote-leading tokens.
     for token in ("Hugo/Jekyll/MkDocs", "bws_cache.json", "~/.password-store/.",
-                  "MATRIX_ACCESS_TOKEN", "@Demetri", "session_id",
+                  "MATRIX_ACCESS_TOKEN", "@handle", "session_id",
                   "x86_64", "video_20261010_155425.mp4",
                   "Metadata Read-Only / Content Read-Only", "non-",
                   "MacBook Pro:", "2a28eed9edb1f3bb59c0b3990f1c60b0",

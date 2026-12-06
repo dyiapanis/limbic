@@ -31,7 +31,7 @@ DIMS = 8
 # Verbatim board text — two board-notice key lines (our wrapper vocabulary).
 BOARD_DUMP = (
     "# Board card: sync rollout\n\n"
-    "Assignee: phoenix\nStatus: running\n\n"
+    "Assignee: workspace\nStatus: running\n\n"
     "Body: the second phase begins after the proxy restart and the smoke "
     "check turns green; handover notes follow the usual template and the "
     "release checklist stays the source of truth across the whole queue."
@@ -39,7 +39,7 @@ BOARD_DUMP = (
 # Dispatcher notice — host-frame literal, unchanged class.
 DISPATCHER_NOTICE = (
     "[kanban] Task t_deadbeef completed.\nTitle: sync rollout\n"
-    "Assignee: phoenix\nOutcome: green"
+    "Assignee: workspace\nOutcome: green"
 )
 # Markdown document dump, heading-led, above the split threshold, no
 # durable marker (no dates, principals, or request intents).
@@ -214,4 +214,4 @@ def test_verdict_helper_edges(provider):
     assert provider._non_memory_verdict(
         "# Renew passport in June 2026") is None  # durable marker
     assert provider._non_memory_verdict(
-        "Assignee: phoenix\nStatus: running") is not None
+        "Assignee: workspace\nStatus: running") is not None
