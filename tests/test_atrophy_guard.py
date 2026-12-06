@@ -6,9 +6,12 @@ Three jobs:
 2. Document the root cause of zero-flags-ever: the band trusts were never
    candidates at the old 0.01 operating point and ARE candidates at 0.05.
 3. Assert the reap guard end-to-end on the store: a reaped fact is gone
-   (facts row + vec_index row); protected facts — retrieval_count >= 5,
-   older_fact_id in an unresolved contradiction link, or excluded via
-   reap_guard_excludes — stay intact, mark parked, forever until lifted.
+   (facts row + vec_index row); a marked fact is never reaped as the
+   older_fact_id of an unresolved contradiction link or excluded via
+   reap_guard_excludes — mark parked until lifted.
+4. F6 (audit 2026-12, option (b)): a marked fact's banking of retrieval_count
+   via passive prefetch injection no longer exempts it — immune-looking
+   facts reap past grace. Maturation still tracks the same counter.
 """
 import math
 import os
@@ -79,6 +82,24 @@ def _marked_at(store, fid):
     return row["atrophy_marked_at"] if row else None
 
 
+class _RecallFloor:
+    """Stub trust engine: only the two recall floors answer (see
+    test_recall_confidence_gate._FakeTrust)."""
+
+    def __init__(self, floor=0.40):
+        self._floor = floor
+
+    def get(self, name):
+        if name == "recall_confidence_floor":
+            return self._floor
+        if name == "relevance_floor":
+            return 0.25
+        return 0.0
+
+    def compute_activation(self, created_at, retrieval_count):
+        return 0.9
+
+
 # ── 1. Operating point ──────────────────────────────────────────────────────
 
 def test_recalibrated_operating_point():
@@ -138,19 +159,67 @@ def test_grace_zero_reaps_the_mark_within_its_turn(store):
 
 # ── 3. Reap guard (protected facts stay intact) ──────────────────────────────
 
-def test_guard_retrieval_count_ge_5(store):
-    """rc >= 5 is never reaped: it surfaced 5+ times. rc < 5 reaps past grace."""
-    protected = _mkfact(store, 1, rc=5)
-    reaped = _mkfact(store, 2, rc=4)
-    for fid in (protected, reaped):
+def test_marked_fact_injections_no_longer_protect(store):
+    """F6 (audit 2026-12, option (b)): sweep_atrophy no longer reads
+    retrieval_count. The counter is bumped only by passive prefetch
+    injection (recall() never touches it), so banked counts exempted
+    exactly the zombie facts the mark exists to retire — the P-A cohort:
+    12 marked, 9 at rc 5-9 via injection. Past grace they reap now."""
+    immunised = _mkfact(store, 1, rc=9)   # the live 'immune' cohort shape
+    still_immune_rc0 = _mkfact(store, 2, rc=0)
+    for fid in (immunised, still_immune_rc0):
         store.mark_atrophy(fid)
         _old_mark(store, fid)
 
     deleted = store.sweep_atrophy(_cutoff(), limit=10)
-    assert deleted == 1
-    assert store.get(protected) is not None
-    assert store.get(reaped) is None
-    assert _marked_at(store, protected) is not None, "protected mark stays parked"
+    assert deleted == 2
+    assert store.get(immunised) is None
+    assert store.get(still_immune_rc0) is None
+
+
+def test_maturation_still_tracks_retrieval_count(store, engine):
+    """Sage verdict 2 companion: option (b) leaves the single counter's
+    maturation semantics alone — track_maturity stamps matured_at when an
+    unmarked fact crosses 5 via the (unchanged) Step-3 injection bump, and
+    compute_activation keeps accelerating with retrieval_count."""
+    fid = _mkfact(store, 1, rc=4)
+    assert store.get(fid)["matured_at"] is None
+    store.update(fid, retrieval_count=5)  # the provider.py:1661 bump, unchanged
+    assert store.get(fid)["matured_at"] is not None
+
+    created = store.get(fid)["created_at"]
+    assert engine.compute_activation(created, 5) > \
+        engine.compute_activation(created, 0)
+
+
+def test_boost_never_crosses_recall_confidence_floor():
+    """Temporal design law, pinned for this card (gate verdict 3): no boost
+    — here the only lever F6 touched, the passively-inflated
+    retrieval_count — may push a fact through recall_confidence_floor.
+    Sub-floor recall results abstain regardless of count; post-floor
+    re-rank is the only boost-shaped mechanism."""
+    from limbic.provider import LimbicMemoryProvider
+
+    p = LimbicMemoryProvider()
+    p._initialised = True
+    p._trust = _RecallFloor()
+    p._session_guardian_of = {}
+    p._get_user_id = lambda sid: "u1"
+    p._config = {}
+
+    def mk(i, s, rc):
+        return {"fact_id": i, "content": f"fact {i}", "composite_score": s,
+                "relevance": s, "retrieval_count": rc}
+
+    # huge injected counts do not open the confidence gate
+    p._search = lambda query, uid, session_id="", user_message="": [
+        mk(0, 0.31, 999), mk(1, 0.12, 40)]
+    out = p.recall("reinflate me", session_id="s1")
+    assert out["status"] == "no_confident_match"
+    assert out["results"] == []
+
+    p._search = lambda query, uid, session_id="", user_message="": [mk(0, 0.55, 1)]
+    assert p.recall("fine query", session_id="s1")["status"] == "ok"
 
 
 def test_guard_unresolved_contradiction_link(store):
@@ -195,23 +264,45 @@ def test_guard_exclude_ids(store):
 
 
 def test_reap_removes_fact_and_vec_row(store):
-    """Post-run gate: the reaped fact is gone from facts AND vec_index; the
-    protected neighbour is fully intact."""
+    """Post-run gate: reaped facts are gone from facts AND vec_index, and
+    the F13 orphan-vector detector reads zero leftovers (reap deletes
+    the vector row with the fact row)."""
     reaped = _mkfact(store, 1, rc=0)
-    protected = _mkfact(store, 3, rc=7)
+    also_reaped = _mkfact(store, 3, rc=7)  # the former rc-exempt cohort
     store.mark_atrophy(reaped)
-    store.mark_atrophy(protected)
+    store.mark_atrophy(also_reaped)
     _old_mark(store, reaped)
-    _old_mark(store, protected)
+    _old_mark(store, also_reaped)
 
     store.sweep_atrophy(_cutoff(), limit=10)
     assert store.get(reaped) is None
     assert store._db.execute(
         "SELECT COUNT(*) FROM vec_index WHERE rowid = ?", (reaped,)
     ).fetchone()[0] == 0
-    assert store.get(protected) is not None
+    assert store.get(also_reaped) is None
     assert store._db.execute(
-        "SELECT COUNT(*) FROM vec_index WHERE rowid = ?", (protected,)
+        "SELECT COUNT(*) FROM vec_index WHERE rowid = ?", (also_reaped,)
+    ).fetchone()[0] == 0
+    assert store.count_orphan_vectors() == 0
+
+
+def test_orphan_vector_detector_counts_dangling_vec_rows(store):
+    """F13 regression: a vec_index row whose facts row vanished (crashed
+    delete, failed reindex) is counted, not silently ignored. The detector
+    is read-only — the healthy pair survives untouched. Post-reap zero is
+    pinned separately by test_reap_removes_fact_and_vec_row."""
+    healthy = _mkfact(store, 1)
+    orphaned = _mkfact(store, 2)
+    assert store.count_orphan_vectors() == 0
+
+    store._write_txn(lambda: store._db.execute(
+        "DELETE FROM facts WHERE fact_id = ?", (orphaned,)))
+    assert store.get(orphaned) is None
+    assert store.count_orphan_vectors() == 1
+
+    assert store.get(healthy) is not None
+    assert store._db.execute(
+        "SELECT COUNT(*) FROM vec_index WHERE rowid = ?", (healthy,)
     ).fetchone()[0] == 1
 
 

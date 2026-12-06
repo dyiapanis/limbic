@@ -2001,9 +2001,11 @@ class LimbicMemoryProvider(MemoryProvider):
         Facts are marked during temporal decay (and at write time) when their
         trust decays below the threshold. After a grace period they are
         physically deleted from the database — except the C4 reap-guard cohort:
-        retrieval_count >= 5, unresolved contradiction links, and the
-        configured reap_guard_excludes (chain-collateral facts blessed for
-        retention) are never reaped here.
+        unresolved contradiction links and the configured reap_guard_excludes
+        (chain-collateral facts blessed for retention) are never reaped here.
+        F6 (audit 2026-12, option (b)): retrieval_count no longer exempts a
+        marked fact — its count is passively injected, so it cannot buy reap
+        protection; maturation still tracks the same counter.
         """
         if not self._storage:
             return

@@ -329,6 +329,12 @@ def cmd_status(args):
     storage = provider._storage
     config = provider._config
 
+    # F13 orphan-vector detector (audit 2026-12): vec_index rows whose fact
+    # row is gone. Count surfaces honestly (-1 = count failed, not zero) and
+    # only a strictly positive count raises the flag; repair is `hermes limbic
+    # reindex`, never an automatic open-time delete.
+    orphans = storage.count_orphan_vectors() if storage else -1
+
     status = {
         "provider": "limbic",
         "version": _plugin_version(),
@@ -337,6 +343,8 @@ def cmd_status(args):
         "storage_backend": config.get("storage", {}).get("provider", "sqlite"),
         "collection": getattr(storage, "_collection", "unknown"),
         "total_facts": storage.count() if storage else 0,
+        "orphan_vectors": orphans,
+        "orphan_vectors_detected": bool(orphans),
         "embedding": config.get("embedding", {}),
         "facts_per_turn": config.get(
             "facts_per_turn", config.get("context_budget", 20)
