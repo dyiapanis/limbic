@@ -1323,16 +1323,19 @@ class LimbicMemoryProvider(MemoryProvider):
             if echo:
                 resp["echo"] = echo
             return resp
-        surfaced = _apply_surface_budget(results)
+        # Explicit recall is a targeted read — full contents, uncapped. The
+        # surface budget (and the per-fact ceiling) is the auto-INJECTION
+        # path's discipline (below); a caller that asks for a fact gets the
+        # whole fact (R7 combined-review: recall trimming was out of scope).
         return {
             "results": [
                 {**({"parent_fact_id": r["split_parent_id"]}
                     if r.get("split_parent_id") else {}),
                  "content": r["content"],
                  **({"filed": r["filed"]} if r.get("filed") else {})}
-                for r in surfaced
+                for r in results
             ],
-            "count": len(surfaced),
+            "count": len(results),
             "status": "ok",
             "top_score": round(top, 4),
         }

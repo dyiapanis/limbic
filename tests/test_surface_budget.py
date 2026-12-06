@@ -153,13 +153,14 @@ def test_empty_and_none_content():
 
 # ── wired into recall() ───────────────────────────────────────────────
 
-def test_recall_payload_capped():
-    facts = [_fact(i, 1200) for i in range(10)]  # 3000 tok total
+def test_recall_explicit_read_uncapped():
+    """An explicit recall is a targeted read — the caller asked for the
+    fact, it gets the whole fact (R7 review: ceiling is injection-only)."""
+    facts = [_fact(i, 1200) for i in range(10)]
     out = _provider_with_results(facts).recall("real query", session_id="s1")
     assert out["status"] == "ok"
-    payload = sum(len(r["content"]) // 4 for r in out["results"])
-    assert payload <= SURFACE_BUDGET_TOKENS
-    assert out["count"] == len(out["results"])
+    assert out["count"] == 10
+    assert all(len(r["content"]) == 1200 for r in out["results"])  # no trim
 
 
 def test_recall_under_budget_unchanged():

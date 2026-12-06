@@ -1,4 +1,4 @@
-"""R6 write-path speed + context budget ceilings (task t_3842a27f).
+"""R6 write-path speed + context budget ceilings (task t-fixture).
 
 E2E on scratch homes (tmp_path): F9 (per-fact injection ceiling, directive
 gating), F10/F11 (numpy bulk centroid + one batched touch transaction per
