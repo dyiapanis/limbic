@@ -7,8 +7,6 @@ Covers:
   - floor-case abstention carries floor, path, best_excerpt (no ids)
   - empty-case abstention carries floor, path="none", no excerpt
   - near-miss content never enters the ok-path results
-  - recall outcome counters bump; stats() exposes abstention_rate
-  - metrics fail soft (a backend without metric support changes nothing)
 """
 import json
 import math
@@ -82,33 +80,3 @@ def test_empty_results_abstention(provider, tmp_path):
     assert out["path"] == "none"
     assert out["best_excerpt"] is None
     assert out["floor"] == pytest.approx(0.50)
-
-
-def test_counters_bump_and_stats_exposes_rate(provider):
-    provider._get_user_id = lambda sid: "u1"
-    provider.remember("counted fact about the red bicycle", user_id="u1")
-    r_ok = provider.recall("red bicycle", session_id="s")
-    r_miss = provider.recall("completely unrelated garble", session_id="s")
-    total = provider._storage.get_metrics()["recall_total"]
-    assert total >= 2
-    if r_miss["status"] == "no_confident_match" and r_ok["status"] == "ok":
-        assert provider._storage.get_metrics()["recall_abstain"] >= 1
-    st = provider.stats(user_id="u1")
-    assert st["recall"]["total"] == total
-    assert isinstance(st["recall"]["abstention_rate"], float) or st["recall"]["abstention_rate"] is None
-    agg = provider.stats()
-    assert agg["recall"]["total"] == total
-
-
-def test_metrics_fail_soft(provider, monkeypatch):
-    provider._get_user_id = lambda sid: "u1"
-    # a storage backend that rejects metrics entirely must not break recall
-    monkeypatch.setattr(provider._storage, "bump_metric",
-                        lambda k, n=1: (_ for _ in ()).throw(RuntimeError("no metrics")))
-    monkeypatch.setattr(provider._storage, "get_metrics",
-                        lambda: (_ for _ in ()).throw(RuntimeError("no metrics")))
-    provider.remember("fact with broken metrics", user_id="u1")
-    out = provider.recall("broken metrics", session_id="s")
-    assert out["status"] in ("ok", "no_confident_match")  # recall still works
-    st = provider.stats(user_id="u1")
-    assert st["recall"]["total"] == 0  # degraded to zeros, no crash

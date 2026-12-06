@@ -91,8 +91,6 @@ def _mk_provider(config, storage):
     p._session_guardian_of = {}
     p._session_buffer = {}
     p._session_lock = threading.Lock()
-    p._prefetch_latencies = []
-    p._component_scores = {"embedding": [], "trust": [], "activation": []}
     p._get_user_id = lambda sid: "u1"
     p._evaluate_trust_signals = lambda *a, **k: None
     p._apply_temporal_decay = lambda uid: None

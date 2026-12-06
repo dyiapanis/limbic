@@ -70,11 +70,8 @@ def make_provider(tmp_path, nli_label="contradiction", max_per_turn=3):
     p._config = {}
     p._session_buffer = {}
     p._session_lock = threading.RLock()
-    p._component_scores = {"embedding": [], "trust": [], "activation": []}
     p._centroid_cache = {}
     p._centroid_writes = 0
-    p._centroid_cache_hits = 0
-    p._centroid_cache_misses = 0
     p._atrophy_marked_count = 0
     p._atrophy_swept_count = 0
     # isolate the unit under test from unrelated collaborators
