@@ -833,12 +833,16 @@ class LimbicMemoryProvider(MemoryProvider):
             # answered "same memory" — the band where the cross-encoder is
             # least trustworthy — and duplicate pairs (cosine 0.978) were
             # stored for months because the NLI label outranked cosine. The
-            # write dedups against the closest fact above the ceiling
-            # regardless of label; the label adds nothing here (no penalty,
-            # no second copy). One classify() is still spent so a
-            # contradiction flag can ride the dedup return — the persisted
-            # link arrives with the nli_score evidence columns (R5). NLI
-            # stays sovereign in the 0.60→0.95 bands.
+            # write dedups against the closest fact at or above 0.95 before
+            # the NLI is consulted. One classify() is still spent: a
+            # contradiction verdict PLUS an explicit correction cue demotes
+            # the corrected fact (owner ruling 2026-12-06 — corrections
+            # demote everywhere); a bare verdict stays record-only, because
+            # near-identical text is the cross-encoder's least reliable
+            # band and the same verdict below 0.95 already carries its own
+            # penalty path. Evidence (incoming text + cosine + score) lands
+            # on the dedup TARGET either way. NLI stays sovereign in the
+            # 0.60→0.95 bands.
             if similarity >= 0.95:
                 should_deduplicate = True
                 dedup_fact_id = existing["fact_id"]
@@ -856,16 +860,37 @@ class LimbicMemoryProvider(MemoryProvider):
                                 nli_score = scorer(existing_content, content).get("contradiction")
                             except Exception as e:
                                 logger.warning("limbic: nli score capture failed: %s", e)
+                        if cued_correction and self._trust is not None:
+                            # Same dock as the sub-ceiling correction band:
+                            # floor-limited, and min() never raises an
+                            # already-lower fact. The correction WORDING, not
+                            # the bare label, is the demote trigger here.
+                            new_trust = max(
+                                min(old_trust, self._trust.correction_floor_value()),
+                                old_trust - self._trust.correction_penalty_value(),
+                            )
+                            self._storage.update(existing["fact_id"], trust_score=new_trust)
+                            self._check_organic_atrophy(
+                                existing["fact_id"], new_trust,
+                                existing.get("last_retrieved"),
+                                created_at=existing.get("created_at"),
+                            )
+                            logger.info(
+                                "limbic: cosine-ceiling correction demotes fact %d "
+                                "trust %.2f → %.2f (similarity %.2f)",
+                                existing["fact_id"], old_trust, new_trust, similarity,
+                            )
+                        else:
+                            logger.info(
+                                "limbic: cosine-ceiling dedup absorbs a contradiction "
+                                "evidence row — fact %d (similarity %.2f, no correction cue)",
+                                existing["fact_id"], similarity,
+                            )
                         absorbed_evidence.append({
                             "fact_id": existing["fact_id"],
                             "similarity": similarity,
                             "nli_score": nli_score,
                         })
-                        logger.info(
-                            "limbic: cosine-ceiling dedup absorbs a contradiction "
-                            "evidence row — fact %d (similarity %.2f)",
-                            existing["fact_id"], similarity,
-                        )
                 break
 
             # Run NLI for all bands above 0.60. The NLI model is noisy on
