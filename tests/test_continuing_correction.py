@@ -21,23 +21,25 @@ logging.disable(logging.CRITICAL)
 
 
 class StubEmbedder:
-    """Deterministic: same text -> same vector, so similarity is predictable.
+    """Curated vectors: distinct texts measure exactly 0.80 cosine — above
+    the 0.70 NLI gate, below interference (0.85) and below the 0.95 cosine
+    ceiling the write path enforces before the NLI runs. (The previous
+    all-constant stub measured 1.0 for every pair, which the cosine ceiling
+    now dedups before the NLI is consulted.)"""
 
-    sha1-derived, NOT hash(): str hash() is salt-seeded per process — when a
-    string hashed to 0 mod 100 the stub returned an all-zero vector, every
-    cosine became 0/0 (NaN), the NLI gate never fired, and the suite
-    inherited a ~2% flake per seeded string (seen on the 0.9.6 windows CI
-    run). The +0.01 floor keeps vectors non-degenerate."""
+    _SIG = {
+        "Grace prefers Postgres for the analytics service": 1,
+        "Grace no longer prefers Postgres for analytics": 4,
+        "Grace likes Postgres for the analytics service": 6,
+    }
 
     def embed(self, text):
         import hashlib
 
-        # Single constant replicated across dims: all vectors are collinear
-        # (pairwise cosine exactly 1.0 — what these tests were designed
-        # around), but the constant is sha1-derived and floored above zero,
-        # so no process seed can produce a zero vector (the 0/0 NaN flake).
-        c = (hashlib.sha1(text.encode()).digest()[0] % 100) / 100.0 + 0.01
-        return [c] * DIMS
+        v = [1.0] + [0.0] * (DIMS - 1)
+        sig = self._SIG.get(text, hashlib.sha1(text.encode()).digest()[0] % DIMS)
+        v[1 + sig % (DIMS - 1)] = 0.5
+        return v
 
 
 class StubNLI:

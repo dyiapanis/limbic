@@ -693,7 +693,12 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
-            return {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            out = {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            if scan["contradicted_ids"]:
+                # Ceiling contradiction flag — the persisted link arrives
+                # with the nli_score evidence columns (R5); surface it now.
+                out["contradicted_ids"] = scan["contradicted_ids"]
+            return out
         contradicted_ids = scan["contradicted_ids"]
 
         # Bayesian surprise — how novel is this fact? Archive-provenance facts
@@ -752,7 +757,12 @@ class LimbicMemoryProvider(MemoryProvider):
         exist yet, which is the sibling exclusion).
 
         The flow runs NLI at every similarity band above 0.60 and branches
-        on the label:
+        on the label. A cosine ceiling precedes the NLI: at ≥ 0.95 the
+        embedding has already answered "same memory" — the band where the
+        cross-encoder is least trustworthy — so the write is treated as a
+        duplicate of the closest existing fact regardless of the NLI label
+        (a contradiction there only flags the dedup return). The NLI stays
+        the arbiter for the 0.60→0.95 bands:
 
           contradiction → store correction + penalise old fact's trust
           entailment    → consistent — no penalty (store new fact normally)
@@ -761,12 +771,16 @@ class LimbicMemoryProvider(MemoryProvider):
             >0.70  → deduplicate (same topic, not related = redundant)
             >0.60  → no action (related but distinct — store normally)
 
-        Contradictions are NEVER deduplicated. Penalties on pre-existing
+        Contradictions are NEVER deduplicated inside the 0.60→0.95 band.
+        Penalties on pre-existing
         facts are applied immediately (same semantics as this path always
         had); the return carries the decision about the CANDIDATE only:
             {"decision": "store"} — "contradicted_ids" to link once the
                                     candidate has a fact_id
-            {"decision": "dedup"} — candidate redundant; "dedup_fact_id"
+            {"decision": "dedup"} — candidate redundant; "dedup_fact_id";
+                                    a ceiling pair may also carry
+                                    "contradicted_ids" as a flag (nothing
+                                    stored, nothing linked)
         """
         should_deduplicate = False
         dedup_fact_id = None
@@ -787,6 +801,29 @@ class LimbicMemoryProvider(MemoryProvider):
 
             if similarity <= 0.60:
                 continue  # too dissimilar — no action
+
+            # Cosine ceiling (audit F3): at ≥ 0.95 the embedding has already
+            # answered "same memory" — the band where the cross-encoder is
+            # least trustworthy — and duplicate pairs (cosine 0.978) were
+            # stored for months because the NLI label outranked cosine. The
+            # write dedups against the closest fact above the ceiling
+            # regardless of label; the label adds nothing here (no penalty,
+            # no second copy). One classify() is still spent so a
+            # contradiction flag can ride the dedup return — the persisted
+            # link arrives with the nli_score evidence columns (R5). NLI
+            # stays sovereign in the 0.60→0.95 bands.
+            if similarity >= 0.95:
+                should_deduplicate = True
+                dedup_fact_id = existing["fact_id"]
+                if self._nli and existing_content:
+                    if self._nli.classify(existing_content, content) == "contradiction":
+                        contradicted_ids.append(existing["fact_id"])
+                        logger.info(
+                            "limbic: cosine-ceiling dedup carries a contradiction "
+                            "flag — fact %d (similarity %.2f)",
+                            existing["fact_id"], similarity,
+                        )
+                break
 
             # Run NLI for all bands above 0.60. The NLI model is noisy on
             # unrelated pairs (probed: benign pairs mislabelled contradiction),

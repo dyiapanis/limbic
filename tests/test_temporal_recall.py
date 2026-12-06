@@ -37,6 +37,13 @@ class FakeEmbedder:
     def embed(self, content, is_query=False):
         v = [float((ord(c) % 13) + 1) for c in (content or "x")[:DIMS]]
         v += [1.0] * (self.dims - len(v))
+        # Seeded facts share one 8-char head, so they used to embed as the
+        # same vector — the cosine ceiling (≥ 0.95) dedups the second write.
+        # A derived ±6 on the last dim puts distinct seed facts at cosine
+        # 0.91 (above the 0.85 interference band, below the ceiling) while
+        # queries keep the shared base, so pool orderings still hold.
+        if not is_query:
+            v[self.dims - 1] += 6.0 if ord((content or "?")[-1]) % 2 else -6.0
         n = (sum(x * x for x in v)) ** 0.5 or 1.0
         return [x / n for x in v]
 
