@@ -136,6 +136,11 @@ class OnnxEmbedder(LimbicEmbedder):
     # cached under its own name so an existing fp32 cache coexists harmlessly.
     _MODEL_FILE = "model_int8.onnx"
 
+    # Hard bounded cap (audit F15): each entry is ~8KB at 1024 dims; an
+    # unbounded cache grows forever on a long-lived gateway.
+    _CACHE_MAX_ENTRIES = 20_000
+    _CACHE_EVICT_COUNT = 5_000
+
     def __init__(self, cache_dir: Optional[str] = None, dims: int = EMBEDDING_DIMS):
         self._session = None
         self._tokenizer = None
@@ -306,6 +311,14 @@ class OnnxEmbedder(LimbicEmbedder):
                            fname, got[:12], expect[:12])
             os.remove(dest)
 
+    def _store_cache(self, cache_key: str, vec: list[float]) -> None:
+        """FIFO-bounded embed cache insert (audit F15): evict the oldest
+        entries at the cap so the cache never exceeds _CACHE_MAX_ENTRIES."""
+        if len(self._cache) >= self._CACHE_MAX_ENTRIES:
+            for k in list(self._cache)[: self._CACHE_EVICT_COUNT]:
+                del self._cache[k]
+        self._cache[cache_key] = vec
+
     def embed(self, content: str, is_query: bool = False) -> Optional[list[float]]:
         """Generate embedding for a text.
 
@@ -357,12 +370,7 @@ class OnnxEmbedder(LimbicEmbedder):
                 embedding = embedding / norm
 
             vec = embedding.tolist()
-            # ponytail: naive cap, evict oldest — embed cache on a long-lived
-            # gateway grows forever (each entry ~8KB at 1024 dims).
-            if len(self._cache) >= 20_000:
-                for k in list(self._cache)[:5000]:
-                    del self._cache[k]
-            self._cache[cache_key] = vec
+            self._store_cache(cache_key, vec)
             return vec
 
         except Exception as e:

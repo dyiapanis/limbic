@@ -260,7 +260,11 @@ class EntityExtractor:
         import spacy
         from spacy.pipeline import EntityRuler
 
-        nlp = spacy.load(_model_path(model))
+        # Exclude the NER-irrelevant stages at load (audit F16): only
+        # tok2vec + ner + this ruler are needed; the tagger/parser/
+        # attribute_ruler/lemmatizer weights never load at boot.
+        nlp = spacy.load(_model_path(model),
+                         exclude=["tagger", "parser", "attribute_ruler", "lemmatizer"])
         ruler = nlp.add_pipe("entity_ruler", before="ner")
         patterns = KNOWN_PATTERNS if not self._known_patterns else self._known_patterns
         if patterns:
