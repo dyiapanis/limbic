@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from typing import Any, Optional
+from typing import Optional
 
 from .embeddings import OnnxEmbedder  # module-level: _ensure_model/_download_model reference this name
 
@@ -56,37 +56,13 @@ LABELS = ["entailment", "neutral", "contradiction"]
 # Fact content is typically short (1-2 sentences), so 256 is generous and keeps inference fast
 MAX_SEQ_LENGTH = 256
 
-# Per-side caps: cap premise and hypothesis independently within the pair
-# budget, so the hypothesis (the newer fact) always keeps its share — a long
-# premise can no longer decide how much of the newer fact the classifier
-# sees. The pair-level truncation below stays on as the backstop. The pair
-# template <s> A </s> </s> B </s> adds 4 special tokens.
-PAIR_SPECIAL_TOKENS = 4
-PER_SIDE_TOKENS = (MAX_SEQ_LENGTH - PAIR_SPECIAL_TOKENS) // 2
-
-
-def _trim_pair_sides(ids, attention_mask, sequence_ids):
-    """Trim an encoded pair per side — each text keeps at most
-    PER_SIDE_TOKENS tokens, specials pass through. Returns (ids, mask)."""
-    kept = [0, 0]
-    out_ids: list[int] = []
-    out_mask: list[int] = []
-    for tok_id, mask, side in zip(ids, attention_mask, sequence_ids):
-        if side is not None and kept[side] >= PER_SIDE_TOKENS:
-            continue
-        if side is not None:
-            kept[side] += 1
-        out_ids.append(tok_id)
-        out_mask.append(mask)
-    return out_ids, out_mask
-
 
 class LimbicNLI:
     """NLI cross-encoder. Loads ONNX model on first use, runs in-process on CPU."""
 
     def __init__(self, cache_dir: Optional[str] = None):
-        self._session: Any = None
-        self._tokenizer: Any = None
+        self._session = None
+        self._tokenizer = None
         self._label_map: dict[int, str] = {}
         self._cache: dict[str, str] = {}
         self._cache_hits = 0
@@ -196,11 +172,6 @@ class LimbicNLI:
         # Default — matches the model's documented output order
         return {0: "entailment", 1: "neutral", 2: "contradiction"}
 
-    def _pair_inputs(self, premise: str, hypothesis: str) -> tuple[list[int], list[int]]:
-        """Tokenize the pair and apply the per-side caps."""
-        enc = self._tokenizer.encode(premise, hypothesis)
-        return _trim_pair_sides(enc.ids, enc.attention_mask, enc.sequence_ids)
-
     def classify(self, premise: str, hypothesis: str) -> str:
         """Classify the relationship between two texts.
 
@@ -234,11 +205,11 @@ class LimbicNLI:
         try:
             import numpy as np
 
-            # Per-side caps — the pair is tokenized whole, then trimmed so a
-            # long premise can never starve the hypothesis (the newer fact)
-            ids, attention = self._pair_inputs(premise, hypothesis)
-            input_ids = np.array([ids], dtype=np.int64)
-            attention_mask = np.array([attention], dtype=np.int64)
+            # Tokenize the pair — cross-encoder processes both texts together
+            # The tokenizer handles the [CLS] premise [SEP] hypothesis [SEP] format
+            encoding = self._tokenizer.encode(premise, hypothesis)
+            input_ids = np.array([encoding.ids], dtype=np.int64)
+            attention_mask = np.array([encoding.attention_mask], dtype=np.int64)
 
             # Run inference
             outputs = self._session.run(
@@ -278,9 +249,9 @@ class LimbicNLI:
         try:
             import numpy as np
 
-            ids, attention = self._pair_inputs(premise, hypothesis)
-            input_ids = np.array([ids], dtype=np.int64)
-            attention_mask = np.array([attention], dtype=np.int64)
+            encoding = self._tokenizer.encode(premise, hypothesis)
+            input_ids = np.array([encoding.ids], dtype=np.int64)
+            attention_mask = np.array([encoding.attention_mask], dtype=np.int64)
             outputs = self._session.run(
                 None,
                 {"input_ids": input_ids, "attention_mask": attention_mask},
