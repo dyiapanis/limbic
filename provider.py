@@ -33,6 +33,11 @@ from .trust import TrustEngine
 # one scale.
 SURFACE_BUDGET_TOKENS = 800
 
+# One fact may never take more than a quarter of the surface budget (audit
+# F9): an oversized stored fact is trimmed AT INJECTION, on this same
+# ~4-chars/token scale — the rest of the turn's budget stays available.
+_MAX_PER_FACT_TOKENS = SURFACE_BUDGET_TOKENS // 4
+
 # Below this many remaining tokens, a trimmed tail fact is a sliver that
 # carries no information — leave it dark instead of surfacing a fragment.
 _MIN_TAIL_TOKENS = 8
@@ -57,10 +62,18 @@ def _apply_surface_budget(results: list[dict]) -> list[dict]:
     for fact in results:
         if remaining <= 0:
             break
-        content = fact.get("content") or ""
+        original = fact.get("content") or ""
+        content = original
         cost = _estimate_tokens(content)
+        if cost > _MAX_PER_FACT_TOKENS:
+            # Ceiling: trim the oversized fact on this same scale and let
+            # the rest of the budget keep flowing (audit F9).
+            keep = _MAX_PER_FACT_TOKENS * 4 - 1
+            content = content[:keep].rstrip() + "…"
+            cost = _MAX_PER_FACT_TOKENS
         if cost <= remaining:
-            surfaced.append(fact)
+            # Never mutate the caller's dicts.
+            surfaced.append({**fact, "content": content} if content != original else fact)
             remaining -= cost
             continue
         if remaining < _MIN_TAIL_TOKENS:
@@ -980,27 +993,54 @@ class LimbicMemoryProvider(MemoryProvider):
             write_count = self._centroid_write_count.get(user_id, 0)
             if write_count == 0 or write_count >= 100 or user_id not in self._centroid_cache:
                 self._centroid_cache_misses += 1
-                # Fetch all embeddings for this user
-                embeddings = self._storage.get_all_embeddings(user_id)
-                if not embeddings or len(embeddings) < 2:
-                    # Not enough facts to compute a meaningful centroid
+                # F10/F11: numpy bulk path — one query, float32 blobs into a
+                # matrix, centroid + distance distribution vectorised. Any
+                # unavailability (no matrix method, no numpy, ragged dims)
+                # falls back to the original per-row Python path below.
+                matrix = None
+                bulk = getattr(self._storage, "get_all_embeddings_matrix", None)
+                if bulk is not None:
+                    matrix = bulk(user_id)
+                if matrix is not None:
+                    if matrix.shape[0] < 2:
+                        # Not enough facts to compute a meaningful centroid
+                        self._centroid_write_count[user_id] = 0
+                        return self._compute_surprise_stub(embedding)
+                    import numpy as np
+                    centroid = matrix.mean(axis=0)
+                    norms = np.linalg.norm(matrix, axis=1)
+                    sims = (matrix @ centroid) / (np.where(norms == 0, 1.0, norms)
+                                                  * (np.linalg.norm(centroid) or 1.0))
+                    sims[norms == 0] = 0.0  # zero-vector rows → distance 1.0 (parity)
+                    distances = sorted((1.0 - sims).tolist())
+                    # Keep the local a plain list: downstream `if not centroid`
+                    # treats arrays ambiguously.
+                    centroid = centroid.tolist()
+                    self._centroid_cache[user_id] = centroid
                     self._centroid_write_count[user_id] = 0
-                    return self._compute_surprise_stub(embedding)
+                    self._centroid_distances[user_id] = distances
+                else:
+                    # Fetch all embeddings for this user
+                    embeddings = self._storage.get_all_embeddings(user_id)
+                    if not embeddings or len(embeddings) < 2:
+                        # Not enough facts to compute a meaningful centroid
+                        self._centroid_write_count[user_id] = 0
+                        return self._compute_surprise_stub(embedding)
 
-                # Compute centroid (element-wise average)
-                dims = len(embeddings[0])
-                centroid = [0.0] * dims
-                for emb in embeddings:
-                    for i in range(dims):
-                        centroid[i] += emb[i]
-                centroid = [c / len(embeddings) for c in centroid]
-                self._centroid_cache[user_id] = centroid
-                self._centroid_write_count[user_id] = 0
+                    # Compute centroid (element-wise average)
+                    dims = len(embeddings[0])
+                    centroid = [0.0] * dims
+                    for emb in embeddings:
+                        for i in range(dims):
+                            centroid[i] += emb[i]
+                    centroid = [c / len(embeddings) for c in centroid]
+                    self._centroid_cache[user_id] = centroid
+                    self._centroid_write_count[user_id] = 0
 
-                # Cache the distance distribution for percentile ranking
-                distances = [self._cosine_distance(emb, centroid) for emb in embeddings]
-                distances.sort()
-                self._centroid_distances[user_id] = distances
+                    # Cache the distance distribution for percentile ranking
+                    distances = [self._cosine_distance(emb, centroid) for emb in embeddings]
+                    distances.sort()
+                    self._centroid_distances[user_id] = distances
             else:
                 self._centroid_cache_hits += 1
                 centroid = self._centroid_cache.get(user_id)
@@ -1658,12 +1698,21 @@ class LimbicMemoryProvider(MemoryProvider):
                         pass
                 logger.debug("limbic: fact %d maturing (activation=%.2f, hours=%.1f)", fact["fact_id"], activation, hours_to_mature)
 
-            self._storage.update(
-                fact["fact_id"],
-                retrieval_count=new_retrieval_count,
-                last_retrieved=now_iso,
-            )
             injected_ids.append(fact["fact_id"])
+
+        # F11: one batched touch transaction per turn (commit point stays at
+        # the turn boundary). Backends/tests without the batch method keep
+        # the original per-fact update() path.
+        bump = getattr(self._storage, "bump_retrievals", None)
+        if bump is not None:
+            bump(injected_ids, now_iso)
+        else:
+            for fact in results:
+                self._storage.update(
+                    fact["fact_id"],
+                    retrieval_count=fact.get("retrieval_count", 0) + 1,
+                    last_retrieved=now_iso,
+                )
 
         # Step 4: Store in session buffer for next-turn evaluation
         with self._session_lock:
@@ -1689,23 +1738,30 @@ class LimbicMemoryProvider(MemoryProvider):
         display_name = self._session_display_name.get(session_id, uid)
         scope = self._session_scope.get(session_id, "adult")
         
+        fact_lines = []
+        for fact in results:
+            # Suppress ephemeral date facts at retrieval time (defense-in-depth)
+            # in case any were stored before the write-time filter was added
+            if self._is_ephemeral_date_fact(fact.get("content", "")):
+                logger.info("limbic: suppressed stale date fact at retrieval (fact_id=%s)",
+                            fact.get("fact_id"))
+                continue
+            fact_lines.append(fact["content"])
+
+        # The identity line is deliberately ALWAYS-ON (audit F9(a)); the
+        # user-separation rule only emits when a fact was actually injected
+        # (audit F9(b)).
         context_parts = [
             f"You're chatting with {display_name} ({scope}). Recalled user preferences shape your responses.",
-            f"User-separation rule: You are talking to {display_name}. Do not reference, mention, or apply "
-            f"other users' personal data (training, health, nutrition, schedule, preferences). "
-            f"If recalled context or conversation history mentions another user, do not surface it "
-            f"to {display_name}.",
         ]
-
-        if results:
-            for fact in results:
-                # Suppress ephemeral date facts at retrieval time (defense-in-depth)
-                # in case any were stored before the write-time filter was added
-                if self._is_ephemeral_date_fact(fact.get("content", "")):
-                    logger.info("limbic: suppressed stale date fact at retrieval (fact_id=%s)",
-                                fact.get("fact_id"))
-                    continue
-                context_parts.append(fact["content"])
+        if fact_lines:
+            context_parts.append(
+                f"User-separation rule: You are talking to {display_name}. Do not reference, mention, or apply "
+                f"other users' personal data (training, health, nutrition, schedule, preferences). "
+                f"If recalled context or conversation history mentions another user, do not surface it "
+                f"to {display_name}."
+            )
+            context_parts.extend(fact_lines)
 
         context = "\n".join(context_parts)
 

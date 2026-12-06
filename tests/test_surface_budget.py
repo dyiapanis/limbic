@@ -110,6 +110,40 @@ def test_single_oversized_fact_surfaces_trimmed():
     assert _estimate_tokens(out[0]["content"]) <= SURFACE_BUDGET_TOKENS
 
 
+# ── per-fact ceiling (audit F9 / R6) ─────────────────────────────────
+
+
+def test_per_fact_ceiling_is_quarter_of_budget():
+    from limbic.provider import _MAX_PER_FACT_TOKENS
+    assert _MAX_PER_FACT_TOKENS == SURFACE_BUDGET_TOKENS // 4
+
+
+def test_oversized_fact_trimmed_and_leaves_room():
+    # Audit F9: one 14,433-char fact previously filled the turn alone.
+    facts = [_fact(0, 14433), _fact(1, 400), _fact(2, 400)]
+    out = _apply_surface_budget(facts)
+    assert [f["fact_id"] for f in out] == [0, 1, 2]
+    assert out[0]["content"].endswith("…")
+    assert _estimate_tokens(out[0]["content"]) == SURFACE_BUDGET_TOKENS // 4
+    total = sum(_estimate_tokens(f["content"]) for f in out)
+    assert total <= SURFACE_BUDGET_TOKENS
+
+
+def test_ceiling_input_never_mutated():
+    facts = [_fact(0, 14433)]
+    _apply_surface_budget(facts)
+    assert facts[0]["content"] == "x" * 14433
+
+
+def test_two_oversized_facts_capped_not_dominant():
+    # Two 14k monsters: each capped at a quarter; nobody eats the turn.
+    facts = [_fact(0, 14433), _fact(1, 14433), _fact(2, 400)]
+    out = _apply_surface_budget(facts)
+    assert [f["fact_id"] for f in out] == [0, 1, 2]
+    total = sum(_estimate_tokens(f["content"]) for f in out)
+    assert total <= SURFACE_BUDGET_TOKENS
+
+
 def test_empty_and_none_content():
     assert _apply_surface_budget([]) == []
     out = _apply_surface_budget([{"fact_id": 1, "content": None,

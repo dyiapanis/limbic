@@ -906,6 +906,65 @@ class SQLiteStorage(LimbicStorage):
     def count_user_facts(self, user_id: str) -> int:
         return self.count(user_id)
 
+    def get_all_embeddings_matrix(self, user_id: str):
+        """Bulk embeddings for a user as an (n, dims) float32 matrix (F11).
+
+        One locked query; float32 vec0 blobs go straight to np.frombuffer
+        instead of a per-row struct.unpack/list round-trip. Returns None
+        whenever the bulk path is unavailable (no numpy, JSON-string
+        storage, ragged dimensions, DB error) — callers fall back to
+        get_all_embeddings.
+        """
+        with self._lock:
+            try:
+                rows = self._db.execute(
+                    """SELECT v.embedding FROM vec_index v
+                       JOIN facts f ON v.rowid = f.fact_id
+                       WHERE f.user_id = ?""",
+                    (user_id,)
+                ).fetchall()
+                if not rows:
+                    return None
+                blobs = [r["embedding"] for r in rows]
+                if any(not isinstance(b, (bytes, bytearray)) for b in blobs):
+                    return None  # JSON-string storage — not the bulk path
+                import numpy as np
+                vecs = [np.frombuffer(b, dtype=np.float32) for b in blobs]
+                # Rows must share the declared dims; ragged stores fall back.
+                if any(v.shape[0] != self._dims for v in vecs):
+                    return None
+                return np.stack(vecs)
+            except ImportError:
+                return None
+            except sqlite3.DatabaseError as e:
+                logger.error("limbic: get_all_embeddings_matrix failed (possible corruption): %s", e)
+                return None
+            except Exception as e:
+                logger.debug("limbic: get_all_embeddings_matrix failed: %s", e)
+                return None
+
+    def bump_retrievals(self, fact_ids: list[int], now_iso: str) -> None:
+        """One transaction for a whole turn's touch updates (F11 batch point).
+
+        Same columns and semantics as the per-fact update() calls (retrieval_count
+        +1, last_retrieved/updated_at stamped), but a single commit at the turn
+        boundary instead of one flock+txn per fact; UPDATE triggers still fire
+        per affected row.
+        """
+        if not fact_ids:
+            return
+        rows = [(now_iso, _now_iso(), int(fid)) for fid in fact_ids]
+
+        def _txn():
+            self._db.executemany(
+                "UPDATE facts SET"
+                " retrieval_count = COALESCE(retrieval_count, 0) + 1,"
+                " last_retrieved = ?, updated_at = ?"
+                " WHERE fact_id = ?",
+                rows,
+            )
+        self._write_txn(_txn)
+
     def list_user_ids(self) -> list[str]:
         """Distinct user_ids present in the store (for identity fallback)."""
         with self._lock:
