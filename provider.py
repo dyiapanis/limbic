@@ -164,17 +164,9 @@ class LimbicMemoryProvider(MemoryProvider):
         self._centroid_write_count: dict[str, int] = {}
         self._centroid_distances: dict[str, list[float]] = {}  # per-user sorted distance distribution
 
-        # Telemetry counters (observability)
-        self._prefetch_latencies: list[float] = []           # ms per prefetch call
-        self._embed_cache_hits = 0
-        self._embed_cache_misses = 0
-        self._centroid_cache_hits = 0
-        self._centroid_cache_misses = 0
+        # Ops health counters (drives reindex/rescue decisions)
         self._atrophy_marked_count = 0
         self._atrophy_swept_count = 0
-        self._component_scores: dict[str, list[float]] = {   # embedding/trust/activation contributions
-            "embedding": [], "trust": [], "activation": []
-        }
 
         # In-process DB maintenance counters (replaces external cron optimize)
         self._prefetch_count = 0  # incremented every prefetch() call
@@ -979,7 +971,6 @@ class LimbicMemoryProvider(MemoryProvider):
             # Check if we need to recompute the centroid
             write_count = self._centroid_write_count.get(user_id, 0)
             if write_count == 0 or write_count >= 100 or user_id not in self._centroid_cache:
-                self._centroid_cache_misses += 1
                 # Fetch all embeddings for this user
                 embeddings = self._storage.get_all_embeddings(user_id)
                 if not embeddings or len(embeddings) < 2:
@@ -1002,7 +993,6 @@ class LimbicMemoryProvider(MemoryProvider):
                 distances.sort()
                 self._centroid_distances[user_id] = distances
             else:
-                self._centroid_cache_hits += 1
                 centroid = self._centroid_cache.get(user_id)
                 distances = self._centroid_distances.get(user_id, [])
 
@@ -1102,27 +1092,6 @@ class LimbicMemoryProvider(MemoryProvider):
 
     # ── Retrieval (Thalamus) ───────────────────────────────────────
 
-    def _bump(self, key: str) -> None:
-        """Recall outcome counter (fails soft, never breaks recall)."""
-        if self._storage:
-            try:
-                self._storage.bump_metric(key)
-            except Exception:
-                pass
-
-    def _recall_metrics(self) -> dict:
-        """Abstention watch — calibration drift is visible here (see
-        eval/calibration.json for the record that chose the floor).
-        Counters are install-wide, not per-user."""
-        try:
-            m = self._storage.get_metrics() if self._storage else {}
-        except Exception:
-            m = {}
-        total = m.get("recall_total", 0)
-        abstain = m.get("recall_abstain", 0)
-        return {"scope": "install-wide", "total": total, "abstained": abstain,
-                "abstention_rate": round(abstain / total, 4) if total else None}
-
     def _abstain_lane(self, query: str, user_id: str, session_id: str,
                       top_row: dict) -> str:
         """Which retrieval lane produced the near-miss — diagnostic only,
@@ -1214,7 +1183,6 @@ class LimbicMemoryProvider(MemoryProvider):
             kept = _apply_surface_budget([{"content": excerpt}])
             if not kept or not kept[0]["content"]:
                 return None
-            self._bump("echo_served")
             # The served excerpt authorises exactly one archive-provenance
             # write-back for this user (consumer: remember(source="archive")).
             self._pending_echo[uid] = True
@@ -1245,9 +1213,7 @@ class LimbicMemoryProvider(MemoryProvider):
         results = self._search(query, uid, session_id=session_id or "")
         if self._trust is None:
             return {"error": "Limbic not initialised", "results": [], "count": 0}
-        self._bump("recall_total")
         if not results:
-            self._bump("recall_abstain")
             floor = self._trust.get("recall_confidence_floor")
             resp: dict = {"results": [], "count": 0,
                           "status": "no_confident_match", "top_score": 0.0,
@@ -1270,7 +1236,6 @@ class LimbicMemoryProvider(MemoryProvider):
         conf_floor = trust.get("recall_confidence_floor")
         top = max(float(r.get("relevance", r.get("composite_score", 0.0)) or 0.0) for r in results)
         if top < conf_floor:
-            self._bump("recall_abstain")
             top_row = max(results, key=lambda r: float(
                 r.get("relevance", r.get("composite_score", 0.0)) or 0.0))
             resp = {"results": [], "count": 0, "status": "no_confident_match",
@@ -1509,21 +1474,6 @@ class LimbicMemoryProvider(MemoryProvider):
             fact["effective_trust"] = trust_score  # kept for observability/logging
             fact["activation"] = activation
 
-            # Dominance + observability. With relevance mandatory, embedding
-            # always dominates what surfaces; trust is reported as the damping
-            # it actually applies, so the adaptation signal stays honest.
-            emb_contribution = emb_score * (1.0 - trust_weight * (1.0 - trust_score))
-            trust_contribution = emb_score * trust_weight * trust_score
-            act_contribution = 0.0
-
-            # Record component contribution for observability (rolling window of 500)
-            self._component_scores["embedding"].append(emb_contribution)
-            self._component_scores["trust"].append(trust_contribution)
-            self._component_scores["activation"].append(act_contribution)
-            for key in self._component_scores:
-                if len(self._component_scores[key]) > 500:
-                    self._component_scores[key] = self._component_scores[key][-500:]
-
             scored.append(fact)
 
         # Relevance floor gating
@@ -1580,18 +1530,13 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Called before each LLM call. Returns context block or empty string."""
-        import time
-        start_ts = time.perf_counter()
-
         if not self._initialised:
             logger.warning("limbic: prefetch skipped — not initialised")
-            self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
             return ""
 
         uid = self._get_user_id(session_id)
         if uid is None:
             logger.warning("limbic: prefetch skipped — no user_id (session=%s)", session_id)
-            self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
             return ""
 
         # Step 1: Evaluate trust signals from previous turn
@@ -1611,7 +1556,6 @@ class LimbicMemoryProvider(MemoryProvider):
             if top_rel < trust.get("recall_confidence_floor"):
                 logger.info("limbic: prefetch abstained (top relevance %.3f < %.3f)",
                             top_rel, trust.get("recall_confidence_floor"))
-                self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
                 return ""
 
         # Surface budget: rank-ordered hard cap on surfaced tokens, cut
@@ -1708,13 +1652,6 @@ class LimbicMemoryProvider(MemoryProvider):
                 context_parts.append(fact["content"])
 
         context = "\n".join(context_parts)
-
-        # Record latency before returning
-        elapsed_ms = (time.perf_counter() - start_ts) * 1000
-        self._prefetch_latencies.append(elapsed_ms)
-        # Keep only last 1000 measurements (rolling window ~1 day at 50 turns)
-        if len(self._prefetch_latencies) > 1000:
-            self._prefetch_latencies = self._prefetch_latencies[-1000:]
 
         return f"<limbic-context>\n{context}\n</limbic-context>"
 
@@ -2297,7 +2234,6 @@ class LimbicMemoryProvider(MemoryProvider):
                         "enabled": bool(self._entity_extractor and self._entity_extractor.available),
                         "languages": getattr(self._entity_extractor, "_languages", None),
                     },
-                    "recall": self._recall_metrics(),
                 }
             else:
                 # Aggregate stats across all users
@@ -2310,25 +2246,6 @@ class LimbicMemoryProvider(MemoryProvider):
 
                 total = self._storage.count()
 
-                # Telemetry summary
-                latencies = self._prefetch_latencies
-                prefetch_avg = round(sum(latencies) / len(latencies), 2) if latencies else 0
-                prefetch_max = round(max(latencies), 2) if latencies else 0
-                prefetch_count = len(latencies)
-
-                embed_total = self._embed_cache_hits + self._embed_cache_misses
-                embed_hit_rate = round(self._embed_cache_hits / embed_total, 3) if embed_total > 0 else 0
-
-                centroid_total = self._centroid_cache_hits + self._centroid_cache_misses
-                centroid_hit_rate = round(self._centroid_cache_hits / centroid_total, 3) if centroid_total > 0 else 0
-
-                # Component dominance (last 500 scores)
-                def _avg(l):
-                    return round(sum(l) / len(l), 4) if l else 0
-                component_dominance = {
-                    k: _avg(v) for k, v in self._component_scores.items()
-                }
-
                 return {
                     "total_facts": total,
                     "users": per_user,
@@ -2338,21 +2255,6 @@ class LimbicMemoryProvider(MemoryProvider):
                         "enabled": bool(self._entity_extractor and self._entity_extractor.available),
                         "languages": getattr(self._entity_extractor, "_languages", None),
                     },
-                    "recall": self._recall_metrics(),
-                    "telemetry": {
-                        "prefetch_calls": prefetch_count,
-                        "prefetch_avg_ms": prefetch_avg,
-                        "prefetch_max_ms": prefetch_max,
-                        "embed_cache_hit_rate": embed_hit_rate,
-                        "embed_cache_hits": self._embed_cache_hits,
-                        "embed_cache_misses": self._embed_cache_misses,
-                        "centroid_cache_hit_rate": centroid_hit_rate,
-                        "centroid_cache_hits": self._centroid_cache_hits,
-                        "centroid_cache_misses": self._centroid_cache_misses,
-                        "atrophy_marked_count": self._atrophy_marked_count,
-                        "atrophy_swept_count": self._atrophy_swept_count,
-                        "component_dominance": component_dominance,
-                    }
                 }
         except Exception as e:
             logger.debug("limbic: stats query failed: %s", e)
