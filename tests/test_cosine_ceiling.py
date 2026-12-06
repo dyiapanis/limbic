@@ -11,7 +11,8 @@ without downloading the ONNX models.
 
 Demotion at the ceiling (owner ruling 2026-12-06): a contradiction verdict
 plus correction wording docks the target's trust like every other band; a
-bare verdict stays record-only (evidence row on the dedup target).
+bare verdict docks nothing. Owner order 2026-12-06 stripped telemetry — no
+evidence record ships with the dedup.
 """
 import math
 import threading
@@ -107,10 +108,7 @@ def test_ceiling_overrides_contradiction_label(tmp_path):
     """Regression (audit pair at cosine 0.978): at ≥ 0.95 the write dedups
     even though the NLI labelled it a contradiction — no second copy, no
     link pair (links JOIN two real facts). A BARE contradiction verdict
-    writes no penalty — demotion needs the correction wording (pinned
-    below). The verdict still lands on the record: its evidence (incoming
-    text + cosine) is persisted on the dedup TARGET (R2 ruling — dedup
-    only the write, keep the record)."""
+    docks nothing — demotion needs the correction wording (pinned below)."""
     p, store, _ = make_provider(tmp_path, MAPPING, nli_label="contradiction")
     first = p.remember(NEW, user_id="grace")
     second = p.remember(DUP98, user_id="grace")
@@ -123,10 +121,6 @@ def test_ceiling_overrides_contradiction_label(tmp_path):
     assert second["contradicted_ids"] == [first["fact_id"]]          # flag recorded
     assert store.get(first["fact_id"])["trust_score"] == 0.5          # bare verdict docks nothing
     assert store.count_open_contradictions("grace") == 0              # no link pair
-    rows = store.absorbed_contradictions(first["fact_id"])
-    assert len(rows) == 1                                             # evidence persisted
-    assert rows[0]["content"] == DUP98                                # full incoming text
-    assert rows[0]["nli_score"] is None            # fake NLI exposes no score surface
 
 
 def test_ceiling_correction_cue_demotes_target(tmp_path):
@@ -134,7 +128,7 @@ def test_ceiling_correction_cue_demotes_target(tmp_path):
     the ceiling band obeys the same rule as every other band. A
     correction-worded contradiction at 0.98 docks the TARGET's trust with
     the same floored penalty as the sub-ceiling band; the bare label
-    without the wording stays record-only (pinned above)."""
+    without the wording docks nothing (pinned above)."""
     p, store, _ = make_provider(tmp_path, MAPPING, nli_label="contradiction")
     p._trust._set("correction_penalty", 0.2)
     p._trust._set("correction_floor", 0.30)
@@ -147,9 +141,6 @@ def test_ceiling_correction_cue_demotes_target(tmp_path):
     assert store._db.execute(FACT_COUNT).fetchone()[0] == 1           # still one fact
     assert store.get(first["fact_id"])["trust_score"] == expected     # demoted
     assert store.count_open_contradictions("grace") == 0               # still no link pair
-    rows = store.absorbed_contradictions(first["fact_id"])
-    assert len(rows) == 1                                              # evidence persisted too
-    assert rows[0]["content"] == CORR98
 
 
 def test_ceiling_dedups_against_the_closest_fact(tmp_path):

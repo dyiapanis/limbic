@@ -130,21 +130,6 @@ class LimbicStorage:
     def count_open_contradictions(self, user_id: str) -> int:
         return 0
 
-    def record_absorbed_contradiction(self, fact_id: int,
-                                      incoming_content: str,
-                                      similarity: float | None = None,
-                                      nli_score: float | None = None) -> None:
-        """Persist ceiling-dedup contradiction evidence (R2 nuance).
-
-        At cosine ≥ 0.95 the write dedups, so the incoming text never
-        becomes a fact and no contradictions pair can represent it (every
-        link JOINs two real facts). Evidence rows on the dedup target keep
-        the record auditable without polluting the link graph.
-        Base default is a no-op: backends without the table still behave
-        flag-only and the caller logs the fallback.
-        """
-        pass
-
     def delete_expired_contradictions(self, cutoff_iso: str) -> int:
         """Drop open links older than the TTL."""
         return 0

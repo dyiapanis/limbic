@@ -693,25 +693,9 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
-            # Ceiling contradiction (sage's ruling: dedup ONLY the write,
-            # keep the record): the incoming text never becomes a fact, so
-            # its contradiction evidence is persisted on the dedup target.
-            # Best-effort — a backend without the helper still gets the
-            # flag, never a failed write.
-            for evidence in scan.get("absorbed_evidence", []):
-                try:
-                    self._storage.record_absorbed_contradiction(
-                        fact_id=scan["dedup_fact_id"],
-                        incoming_content=content,
-                        similarity=evidence["similarity"],
-                        nli_score=evidence["nli_score"],
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "limbic: could not persist absorbed-contradiction "
-                        "evidence for fact %d: %s",
-                        scan["dedup_fact_id"], e,
-                    )
+            # Ceiling contradiction (R2): dedup ONLY the write. Owner order
+            # 2026-12-06 stripped telemetry — no evidence record ships; the
+            # bare flag still rides the return.
             out = {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
             if scan["contradicted_ids"]:
                 out["contradicted_ids"] = scan["contradicted_ids"]
@@ -796,24 +780,15 @@ class LimbicMemoryProvider(MemoryProvider):
                                     candidate has a fact_id
             {"decision": "dedup"} — candidate redundant; "dedup_fact_id";
                                     a ceiling pair may also carry
-                                    "contradicted_ids" as a flag plus
-                                    "absorbed_evidence" rows
-                                    (similarity/nli_score) — the caller
-                                    persists the contradiction evidence on
-                                    the dedup target; no link pair exists
-                                    (contradictions JOIN two real facts)
+                                    "contradicted_ids" as a bare flag —
+                                    no link pair exists (contradictions
+                                    JOIN two real facts)
         """
         should_deduplicate = False
         dedup_fact_id = None
         # Older facts NLI flagged as contradicted by this write. The link cannot
         # be written here — this fact has no fact_id until store() below.
         contradicted_ids: list[int] = []
-        # Ceiling-dedup contradiction evidence. Dedup means the incoming
-        # text never becomes a fact, so no contradictions row can represent
-        # it (every link pair JOINs two real facts). The evidence is
-        # persisted on the dedup TARGET instead — full incoming text,
-        # cosine, and NLI score — re-verifiable, graph-safe.
-        absorbed_evidence: list[dict] = []
         p_entail = 0.0               # graded above tau — recorded in the evidence log
 
         # Correction cue is content-constant — evaluate once, not per
@@ -837,29 +812,16 @@ class LimbicMemoryProvider(MemoryProvider):
             # the NLI is consulted. One classify() is still spent: a
             # contradiction verdict PLUS an explicit correction cue demotes
             # the corrected fact (owner ruling 2026-12-06 — corrections
-            # demote everywhere); a bare verdict stays record-only, because
+            # demote everywhere); a bare verdict changes nothing, because
             # near-identical text is the cross-encoder's least reliable
             # band and the same verdict below 0.95 already carries its own
-            # penalty path. Evidence (incoming text + cosine + score) lands
-            # on the dedup TARGET either way. NLI stays sovereign in the
-            # 0.60→0.95 bands.
+            # penalty path. NLI stays sovereign in the 0.60→0.95 bands.
             if similarity >= 0.95:
                 should_deduplicate = True
                 dedup_fact_id = existing["fact_id"]
                 if self._nli and existing_content:
                     if self._nli.classify(existing_content, content) == "contradiction":
                         contradicted_ids.append(existing["fact_id"])
-                        # Best-effort score capture for the evidence row —
-                        # same philosophy as the band-path scorer: a missing
-                        # or misbehaving scorer never breaks the write (NULL
-                        # score, evidence still carries text + cosine).
-                        nli_score = None
-                        scorer = getattr(self._nli, "classify_scores", None)
-                        if scorer:
-                            try:
-                                nli_score = scorer(existing_content, content).get("contradiction")
-                            except Exception as e:
-                                logger.warning("limbic: nli score capture failed: %s", e)
                         if cued_correction and self._trust is not None:
                             # Same dock as the sub-ceiling correction band:
                             # floor-limited, and min() never raises an
@@ -880,17 +842,6 @@ class LimbicMemoryProvider(MemoryProvider):
                                 "trust %.2f → %.2f (similarity %.2f)",
                                 existing["fact_id"], old_trust, new_trust, similarity,
                             )
-                        else:
-                            logger.info(
-                                "limbic: cosine-ceiling dedup absorbs a contradiction "
-                                "evidence row — fact %d (similarity %.2f, no correction cue)",
-                                existing["fact_id"], similarity,
-                            )
-                        absorbed_evidence.append({
-                            "fact_id": existing["fact_id"],
-                            "similarity": similarity,
-                            "nli_score": nli_score,
-                        })
                 break
 
             # Run NLI for all bands above 0.60. The NLI model is noisy on
@@ -985,8 +936,7 @@ class LimbicMemoryProvider(MemoryProvider):
                 # 0.60-0.70 neutral: store normally — related but distinct
         if should_deduplicate:
             return {"decision": "dedup", "dedup_fact_id": dedup_fact_id,
-                    "contradicted_ids": contradicted_ids,
-                    "absorbed_evidence": absorbed_evidence}
+                    "contradicted_ids": contradicted_ids}
         return {"decision": "store", "dedup_fact_id": None,
                 "contradicted_ids": contradicted_ids}
 
