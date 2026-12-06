@@ -443,6 +443,28 @@ class LimbicMemoryProvider(MemoryProvider):
     # the string: straight, curly, single and double.
     _QUOTE_OPENERS = "\"'\u201c\u201d\u2018\u2019"
 
+    # R3 (audit F4) write-path gate: verbatim non-memory artifacts — task
+    # -board card text pasted as a fact, dispatcher notices, document bodies
+    # (README/plugin docs) with no memory content. Audit: ~7% of the facts
+    # in the largest store were these. Mechanical, high precision: refusal
+    # fires on structural corroboration only, never on a bare prefix —
+    #   board leg: ≥2 board-notice key lines (our own wrapper vocabulary,
+    #     the same doctrine as the host-frame list: "Assignee:", "Status:",
+    #     "Parent task results", …) — verbatim board text;
+    #   document legs: markdown heading dumps above the split threshold with
+    #     no durable marker (fragment-gate escape doctrine — an organic
+    #     heading-led memory like "# Renew passport in June 2026" survives;
+    #     a dump citing dates inside the artifact is still refused by the
+    #     board leg when it carries board scaffolding).
+    _BOARD_KEY_LINE_RE = re.compile(
+        r"^[^\S\n]*#*\s*(?:Assignee:|Status:|Title:|Priority:|Acceptance"
+        r"|Parent task results|Comment thread|comment from worker|comment thread"
+        r"|Recent work|do NOT merge|Branch from main)",
+        re.M,
+    )
+    _DOC_HEADING_LINE_RE = re.compile(r"^#{1,6} ", re.M)
+    _KANBAN_LEAD = "[kanban] Task"
+
     def _make_principal_re(self):
         """Known-principal name matcher from the identity manifest.
 
@@ -503,6 +525,35 @@ class LimbicMemoryProvider(MemoryProvider):
         if principal and principal.search(text):
             return True
         return bool(self._REQUEST_INTENT_RE.search(text))
+
+    def _non_memory_verdict(self, content: str) -> str | None:
+        """Reason string when content is a verbatim non-memory artifact.
+
+        R3 (audit F4): mechanical, precision-first refusal of verbatim
+        board scaffolding (≥2 of the gateway's own board-notice key lines —
+        the host-frame doctrine applied to pasted card text) and of
+        document dumps (markdown headings at/above the split threshold).
+        The document legs keep the fragment-gate durable-marker escape:
+        an organic heading-led memory like "# Renew passport in June
+        2026" survives; only marker-free dumps at/over the split
+        threshold are refused (splitter could not rescue them — they are
+        one document, not multiple facts).
+        """
+        text = content.strip()
+        if not text:
+            return None
+        if text.startswith(self._KANBAN_LEAD):
+            return "task-dispatcher notice is verbatim host output"
+        if len(self._BOARD_KEY_LINE_RE.findall(text)) >= 2:
+            return "verbatim board-card text is not a fact"
+        if len(text) < int(self._config.get("split_threshold_chars", 700)):
+            return None
+        if self._has_durable_marker(text):
+            return None
+        if (text.startswith("#")
+                or len(self._DOC_HEADING_LINE_RE.findall(text)) >= 2):
+            return "markdown document dump is not a fact"
+        return None
 
     def remember(self, content: str, user_id: str | None = None,
                  session_id: str | None = None,
@@ -603,11 +654,22 @@ class LimbicMemoryProvider(MemoryProvider):
                       "[IMPORTANT: Background process",
                       "background process results arrived while this session was busy",
                       "[Background process proc_",
-                      "[ASYNC DELEGATION BATCH COMPLETE"):
+                      "[ASYNC DELEGATION BATCH COMPLETE",
+                      "[kanban] Task"):
             if frame in content:
                 logger.info("limbic: rejected host-frame text (len=%d)", len(content))
                 return {"status": "rejected_host_frame",
                         "reason": "session framing text is not a fact"}
+
+        # R3 (audit F4) write-path gate: refuse verbatim non-memory
+        # artifacts (board-card text, dispatcher notices, document bodies)
+        # before the fragment gate/splitter. Structural corroboration only;
+        # class rides in the reason for the post-deploy rejection-log review.
+        not_memory = self._non_memory_verdict(content)
+        if not_memory is not None:
+            logger.info("limbic: rejected non-memory content (len=%d, class=%s)",
+                        len(content), not_memory)
+            return {"status": "rejected_not_memory", "reason": not_memory}
 
         # Fragment gate (sprint C6 — the plan's 40-char threshold absorbed
         # into this gate, not a parallel mechanism).

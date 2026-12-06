@@ -87,3 +87,48 @@ def test_extraction_never_returns_junk_even_when_labeled():
     assert not (junk & names), names  # fixture junk never leaves extraction
     assert "Grace" in names  # real entities still come through
     assert not junk & {e["name"] for e in extractor.extract("We met 10 of them, then one more.")}
+
+
+def test_technical_token_classes_are_junk():
+    # Audit 2026-12 F5 fixtures (live-store rows): slash lists, path-like
+    # strings, env-var names, bare handles, snake identifiers, 6+ digit
+    # runs, hex/long tokens, dangling fragments, quote-leading tokens.
+    for token in ("Hugo/Jekyll/MkDocs", "bws_cache.json", "~/.password-store/.",
+                  "MATRIX_ACCESS_TOKEN", "@handle", "session_id",
+                  "x86_64", "video_20261010_155425.mp4",
+                  "Metadata Read-Only / Content Read-Only", "non-",
+                  "MacBook Pro:", "2a28eed9edb1f3bb59c0b3990f1c60b0",
+                  '"Hey'):
+        assert is_junk_entity(token, "PERSON"), token
+
+
+def test_mxid_never_junk():
+    # Review R3: `@user:server` MXIDs are identity coordinates (identity.py
+    # fallback rules) — the @/underscore classes must never eat them, and
+    # the discriminator is stated in the code: handle = `@name` without
+    # `:server`.
+    for mxid in ("@grace:hs.org", "@alice:example.com", "@u:s.co"):
+        assert not is_junk_entity(mxid, "PERSON"), mxid
+        assert not is_junk_entity(mxid, ""), mxid
+    assert is_junk_entity("@grace", "PERSON")      # bare handle (no :server)
+    assert is_junk_entity("@grace:", "PERSON")
+
+
+def test_dotted_names_and_versions_survive():
+    # Precision floors the dotted-suffix class: mid-name dots and hyphens
+    # are legitimate in names and version strings.
+    for name in ("St. Vincent", "U.S. Army", "gpt-live-1.1"):
+        assert not is_junk_entity(name, "PERSON"), name
+
+
+def test_mislabeled_date_entities_junk_unless_real_date():
+    # Audit: 162/166 stored DATE rows were not dates. The validator keeps
+    # real parses and rejects tagger noise. (Shape classes stay untouched:
+    # e.g. "1080p" as PERSON is legitimate shape and only dies on the
+    # DATE-typed validator.)
+    for token in ("+ 12.7s", "/week", "1080p", "01:30 daily", "Tuesday",
+                  "8 years old", "7-day", "macos-14 + macos-15"):
+        assert is_junk_entity(token, "DATE"), token
+    for name in ("October 19 2026", "12 March 2026", "Nov 2026",
+                 "June 2026", "May 16, 2026"):
+        assert not is_junk_entity(name, "DATE"), name
