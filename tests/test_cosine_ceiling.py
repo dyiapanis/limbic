@@ -100,8 +100,10 @@ def _store_raw(store, i, vec, trust=0.5):
 def test_ceiling_overrides_contradiction_label(tmp_path):
     """Regression (audit pair at cosine 0.978): at ≥ 0.95 the write dedups
     even though the NLI labelled it a contradiction — no second copy, no
-    penalty, no persisted link; the label survives only as a flag on the
-    dedup return (one classify, no storage decision)."""
+    penalty, no link pair (links JOIN two real facts). The contradiction
+    still lands on the record: its evidence (incoming text + cosine) is
+    persisted on the dedup TARGET (R2 ruling — dedup only the write,
+    keep the record)."""
     p, store, _ = make_provider(tmp_path, MAPPING, nli_label="contradiction")
     first = p.remember(NEW, user_id="grace")
     second = p.remember(DUP98, user_id="grace")
@@ -113,7 +115,11 @@ def test_ceiling_overrides_contradiction_label(tmp_path):
     assert p._nli.calls == 1            # label consulted once — for the flag
     assert second["contradicted_ids"] == [first["fact_id"]]          # flag recorded
     assert store.get(first["fact_id"])["trust_score"] == 0.5          # no penalty wrote
-    assert store.count_open_contradictions("grace") == 0              # nothing persisted
+    assert store.count_open_contradictions("grace") == 0              # no link pair
+    rows = store.absorbed_contradictions(first["fact_id"])
+    assert len(rows) == 1                                             # evidence persisted
+    assert rows[0]["content"] == DUP98                                # full incoming text
+    assert rows[0]["nli_score"] is None            # fake NLI exposes no score surface
 
 
 def test_ceiling_dedups_against_the_closest_fact(tmp_path):

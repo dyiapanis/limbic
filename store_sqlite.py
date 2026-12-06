@@ -501,6 +501,26 @@ class SQLiteStorage(LimbicStorage):
         """)
         db.execute("CREATE INDEX IF NOT EXISTS idx_contradictions_open ON contradictions(resolved_at)")
 
+        # Ceiling-dedup contradiction evidence (R2 nuance): cosine ≥ 0.95
+        # dedups the write, so the incoming text never becomes a fact and no
+        # pair can link to it. Evidence rides on the dedup TARGET instead —
+        # full incoming text + cosine + NLI score, re-verifiable, and the
+        # link graph stays reserved for true fact↔fact pairs.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS absorbed_contradictions (
+                absorbed_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                fact_id       INTEGER NOT NULL,
+                content       TEXT NOT NULL,
+                similarity    REAL,
+                nli_score     REAL,
+                created_at    TEXT NOT NULL,
+                FOREIGN KEY (fact_id) REFERENCES facts(fact_id) ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_absorbed_fact ON absorbed_contradictions(fact_id)
+        """)
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS mentions (
                 fact_id INTEGER NOT NULL,
@@ -1025,6 +1045,36 @@ class SQLiteStorage(LimbicStorage):
                 (newer_fact_id, older_fact_id, _now_iso(), label),
             )
         return self._write_txn(_txn)
+
+    def record_absorbed_contradiction(self, fact_id: int,
+                                      incoming_content: str,
+                                      similarity: float | None = None,
+                                      nli_score: float | None = None) -> None:
+        """Persist ceiling-dedup contradiction evidence on the dedup target.
+
+        Bounded growth: rows only appear on the rare ≥0.95 contradiction
+        branch of a dedup, and every row cascades away with its fact.
+        """
+        def _txn():
+            self._db.execute(
+                """INSERT INTO absorbed_contradictions
+                   (fact_id, content, similarity, nli_score, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (fact_id, incoming_content, similarity, nli_score, _now_iso()),
+            )
+        return self._write_txn(_txn)
+
+    def absorbed_contradictions(self, fact_id: int) -> list[dict]:
+        """Evidence rows for a fact, newest first — audit surface, read-only."""
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT absorbed_id, content, similarity, nli_score, created_at
+                   FROM absorbed_contradictions
+                   WHERE fact_id = ?
+                   ORDER BY absorbed_id DESC""",
+                (fact_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def unresolved_contradictions(self, user_id: str, limit: int) -> list[dict]:
         """Open links for a user, oldest first, bounded.
