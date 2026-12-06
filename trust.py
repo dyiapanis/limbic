@@ -69,7 +69,9 @@ DEFAULT_PARAMS = {
     # 0.01 crossing needs 14-68+ uninterrupted anchor-days. 0.05 is the
     # measured zombie band; grace_days >= 7 is the review window between mark
     # and reap (no fictitious confirm actor). sweep_atrophy enforces the reap
-    # guard (open contradiction links, retrieval_count >= 5, exclude list).
+    # guard (open contradiction links, exclude list) — F6 (audit 2026-12,
+    # option (b)): retrieval_count no longer protects a marked fact at reap;
+    # the counter keeps feeding maturation (track_maturity, activation).
     "atrophy_threshold":           {"value": 0.05, "min": 0.001, "max": 0.20},
     "atrophy_horizon_multiplier":  {"value": 0,    "min": 0,    "max": 10},  # 0 = no horizon check, trust-only
     "atrophy_grace_days":          {"value": 7,    "min": 0,    "max": 30},  # review window between mark and reap

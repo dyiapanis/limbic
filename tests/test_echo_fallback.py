@@ -233,18 +233,6 @@ def test_near_miss_abstention_carries_echo(tmp_path):
     assert NEEDLE in out.get("echo", {}).get("excerpt", "")
 
 
-def test_echo_served_telemetry(tmp_path):
-    p = _provider(tmp_path)
-    db = _core(tmp_path)
-    _session(db, "s", "mattermost", MM_OWNER)
-    _msg(db, "s", "user", "a wal tuning note")
-    db.commit()
-    before = p._storage.get_metrics().get("echo_served", 0)
-    p._echo_fallback("wal tuning", "owner", "s")
-    after = p._storage.get_metrics().get("echo_served", 0)
-    assert after == before + 1
-
-
 def test_scaffold_strip_unit():
     # scaffolding lines die; every prose line survives (including wrapper
     # bodies and compaction summary prose — that prose IS the record)

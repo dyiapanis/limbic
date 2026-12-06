@@ -408,6 +408,18 @@ class SQLiteStorage(LimbicStorage):
         self._write_txn(_txn)
         self._embedder_stale = False
 
+    # Canonical FTS update-sync trigger, F12 (audit 2026-12): the correct UPDATE
+    # scope is OF content, so bookkeeping updates that never touch content
+    # (retrieval_count / last_retrieved / trust) do not rewrite the external-
+    # content FTS row. One source of truth: _init_schema creates fresh stores'
+    # trigger from this text and the drift repair recreates drifted stores'.
+    _FTS_AU_TRIGGER_SQL = """
+        CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF content ON facts BEGIN
+            INSERT INTO facts_fts(facts_fts, rowid, content) VALUES('delete', old.fact_id, old.content);
+            INSERT INTO facts_fts(rowid, content) VALUES (new.fact_id, new.content);
+        END
+    """
+
     def _init_schema(self):
         """Create all tables, indexes, triggers if they don't exist."""
         db = self._db
@@ -535,12 +547,23 @@ class SQLiteStorage(LimbicStorage):
                 INSERT INTO facts_fts(facts_fts, rowid, content) VALUES('delete', old.fact_id, old.content);
             END
         """)
-        db.execute("""
-            CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF content ON facts BEGIN
-                INSERT INTO facts_fts(facts_fts, rowid, content) VALUES('delete', old.fact_id, old.content);
-                INSERT INTO facts_fts(rowid, content) VALUES (new.fact_id, new.content);
-            END
-        """)
+        db.execute(self._FTS_AU_TRIGGER_SQL)
+
+        # F12 trigger-drift repair (audit 2026-12): stores opened under older
+        # code carry facts_au as 'AFTER UPDATE ON facts', so every metadata
+        # write (retrieval_count / last_retrieved / trust bumps) also rewrites
+        # the external-content FTS row. CREATE IF NOT EXISTS never upgrades an
+        # existing trigger, so detect the drifted shape and recreate exactly
+        # once; fresh stores and already-repaired stores match and no-op.
+        au_sql = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='facts_au'"
+        ).fetchone()
+        if au_sql and au_sql[0] and "OF CONTENT" not in au_sql[0].upper():
+            logger.warning(
+                "limbic: facts_au trigger drift at %s — recreating as "
+                "AFTER UPDATE OF content", self._db_path)
+            db.execute("DROP TRIGGER IF EXISTS facts_au")
+            db.execute(self._FTS_AU_TRIGGER_SQL)
 
         # Embedder stamp — records which model (id + revision + quantization)
         # produced the vectors in vec_index. Written on first open (adoption),
@@ -905,6 +928,65 @@ class SQLiteStorage(LimbicStorage):
 
     def count_user_facts(self, user_id: str) -> int:
         return self.count(user_id)
+
+    def get_all_embeddings_matrix(self, user_id: str):
+        """Bulk embeddings for a user as an (n, dims) float32 matrix (F11).
+
+        One locked query; float32 vec0 blobs go straight to np.frombuffer
+        instead of a per-row struct.unpack/list round-trip. Returns None
+        whenever the bulk path is unavailable (no numpy, JSON-string
+        storage, ragged dimensions, DB error) — callers fall back to
+        get_all_embeddings.
+        """
+        with self._lock:
+            try:
+                rows = self._db.execute(
+                    """SELECT v.embedding FROM vec_index v
+                       JOIN facts f ON v.rowid = f.fact_id
+                       WHERE f.user_id = ?""",
+                    (user_id,)
+                ).fetchall()
+                if not rows:
+                    return None
+                blobs = [r["embedding"] for r in rows]
+                if any(not isinstance(b, (bytes, bytearray)) for b in blobs):
+                    return None  # JSON-string storage — not the bulk path
+                import numpy as np
+                vecs = [np.frombuffer(b, dtype=np.float32) for b in blobs]
+                # Rows must share the declared dims; ragged stores fall back.
+                if any(v.shape[0] != self._dims for v in vecs):
+                    return None
+                return np.stack(vecs)
+            except ImportError:
+                return None
+            except sqlite3.DatabaseError as e:
+                logger.error("limbic: get_all_embeddings_matrix failed (possible corruption): %s", e)
+                return None
+            except Exception as e:
+                logger.debug("limbic: get_all_embeddings_matrix failed: %s", e)
+                return None
+
+    def bump_retrievals(self, fact_ids: list[int], now_iso: str) -> None:
+        """One transaction for a whole turn's touch updates (F11 batch point).
+
+        Same columns and semantics as the per-fact update() calls (retrieval_count
+        +1, last_retrieved/updated_at stamped), but a single commit at the turn
+        boundary instead of one flock+txn per fact; UPDATE triggers still fire
+        per affected row.
+        """
+        if not fact_ids:
+            return
+        rows = [(now_iso, _now_iso(), int(fid)) for fid in fact_ids]
+
+        def _txn():
+            self._db.executemany(
+                "UPDATE facts SET"
+                " retrieval_count = COALESCE(retrieval_count, 0) + 1,"
+                " last_retrieved = ?, updated_at = ?"
+                " WHERE fact_id = ?",
+                rows,
+            )
+        self._write_txn(_txn)
 
     def list_user_ids(self) -> list[str]:
         """Distinct user_ids present in the store (for identity fallback)."""
@@ -1419,20 +1501,26 @@ class SQLiteStorage(LimbicStorage):
                       exclude_ids: set[int] | None = None) -> int:
         """Delete facts whose atrophy mark is older than before_iso.
 
-        C4 reap guard — a marked fact is never swept when it is
-        retrieval_count >= 5 (surfaced 5+ times), the older_fact_id of an
-        UNRESOLVED contradiction link, or explicitly excluded by the
+        C4 reap guard, amended by F6 (audit 2026-12, option (b)): a marked
+        fact is swept past grace unless it is the older_fact_id of an
+        UNRESOLVED contradiction link or it is explicitly excluded by the
         provider (reap_guard_excludes: chain-collateral facts blessed for
-        retention by the C2 replay). Protected facts keep their mark parked;
-        the guard decides again on every sweep. Optional user_id scopes the
-        sweep to that user; without it the sweep is global (legacy callers).
-        Single transaction — all-or-nothing.
+        retention by the C2 replay). The former retrieval_count >= 5
+        exemption is gone: retrieval_count is incremented only by passive
+        prefetch injection (recall() never touches it), so a banked count
+        protects exactly the zombie facts the mark exists to retire — a
+        marked fact can no longer earn (or bank) reap protection from its
+        injections. Retention rests on trust recovery (unmark before grace),
+        open contradiction links, and the exclude list. Guard decides again
+        on every sweep. Optional user_id scopes the sweep to that user;
+        without it the sweep is global (legacy callers). Single transaction
+        — all-or-nothing; _init_schema never calls this, so opening a store
+        cannot reap.
         """
         def _txn():
             sql = """SELECT fact_id FROM facts
                      WHERE atrophy_marked_at IS NOT NULL
                      AND atrophy_marked_at < ?
-                     AND COALESCE(retrieval_count, 0) < 5
                      AND NOT EXISTS (
                        SELECT 1 FROM contradictions c
                        WHERE c.older_fact_id = facts.fact_id
@@ -1472,6 +1560,28 @@ class SQLiteStorage(LimbicStorage):
             except Exception as e:
                 logger.warning("limbic: count_atrophy_candidates failed: %s", e)
                 return 0
+
+    def count_orphan_vectors(self) -> int:
+        """F13 orphan-vector detector: vec_index rows whose fact row is gone.
+
+        Read-only diagnostic surfaced via `limbic status`; repair is
+        `hermes limbic reindex` (never an automatic delete at open — the
+        detector only observes). Returns -1 on failure so status can show an
+        honest 'unknown' instead of passing as zero.
+        """
+        with self._lock:
+            try:
+                row = self._db.execute("""
+                    SELECT COUNT(*) FROM (SELECT rowid FROM vec_index) AS v
+                    WHERE NOT EXISTS (SELECT 1 FROM facts WHERE fact_id = v.rowid)
+                """).fetchone()
+                return row[0] if row else 0
+            except sqlite3.DatabaseError as e:
+                logger.error("limbic: orphan-vector count failed (possible corruption): %s", e)
+                return -1
+            except Exception as e:
+                logger.warning("limbic: orphan-vector count failed: %s", e)
+                return -1
 
     # ── Reindex ────────────────────────────────────────────────────
 

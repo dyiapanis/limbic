@@ -96,6 +96,10 @@ class LimbicStorage:
     def count_faded(self, user_id: str, threshold: float = 0.3) -> int:
         return 0
 
+    def count_orphan_vectors(self) -> int:
+        """F13 detector: vec_index rows with no facts row. -1 = unknown."""
+        return -1
+
     def check_embedder_stamp(self, stamp: str | None, dims: int) -> bool:
         """Abstract default: no stamping support (never stale)."""
         return False
