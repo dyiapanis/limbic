@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -55,13 +56,58 @@ DEFAULT_JUNK_WORDS = frozenset("""
 
 _HAS_DIGIT = re.compile(r"\d")
 
+# R3 technical-token classes (audit 2026-12 F5): a live store collected 375
+# such rows past the old filter (23% of entities) — slash lists ("a|b|c"),
+# path-like strings ("~/.password-store/."), env-var names
+# ("FASTMAIL_MCP_TOKEN"), dotted file names ("bws_cache.json"), bare handles
+# ("@Demetri"), 6+ digit runs, hex/long tokens, dangling fragments
+# ("non-", "MacBook Pro:"). These never graph-link a useful coordinate.
+# Discriminator (review R3): a Matrix MXID `@user:server` is a legitimate
+# identifier per the identity fallback rules and is NEVER junk; a bare
+# `@name` handle is.
+_TECH_TOKEN_CHARS = re.compile(r"[_/\\=~@?\[\]{}]")
+_DOTTED_SUFFIX = re.compile(r"[A-Za-z]\.[A-Za-z0-9]{1,6}$")
+_ALL_CAPS_SNAKE = re.compile(r"[A-Z0-9_]{3,}")
+_SIX_DIGIT_RUN = re.compile(r"\d{6,}")
+_LEADING_QUOTE = re.compile(r"^[\"'\u201c\u201d\u2018\u2019]")
+_TRAILING_PUNCT = (".", "\u00b7", ":", ";", ",", "!", "-", "\u2014")
+# Bare-handle/quote/digit-only fragments are junk; a full `@user:server`
+# MXID is a real identifier (identity.py fallback rules).
+_MXID_RE = re.compile(r"@[A-Za-z0-9._=+\-]+:[A-Za-z0-9.\-]+\Z")
+
+# R3: a NE-DATE span is only an entity when it parses as a real date.
+# Audit: 162/166 stored DATE rows were not dates ("1080p", "01:30 daily",
+# "macos-14 + macos-15") — tagger noise, not calendar coordinates.
+_DATE_FORMATS = (
+    "%Y-%m-%d", "%Y-%m",
+    "%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y",
+    "%d %B, %Y", "%d %b, %Y", "%B %d, %Y", "%b %d, %Y",
+    "%B %Y", "%b %Y", "%d %B", "%d %b", "%B %d", "%b %d",
+)
+
+
+def _is_real_date_name(token: str) -> bool:
+    name = token.strip().rstrip(".,;:")
+    for fmt in _DATE_FORMATS:
+        try:
+            datetime.strptime(name, fmt)
+            return True
+        except ValueError:
+            continue
+    return False
+
 
 def is_junk_entity(name: str, ent_type: str = "", extra_words=None) -> bool:
     """True when an extracted entity name falls in a junk class.
 
     Classes: single-char; token with a digit but no letters ("10", "$40",
     "50%", "16:00"); NER number/quantity labels (CARDINAL, ORDINAL, MONEY,
-    PERCENT, QUANTITY); number-word/function-word list ("One", "then").
+    PERCENT, QUANTITY); number-word/function-word list ("One", "then"); a
+    NE-DATE span that does not parse as a real date; technical tokens —
+    paths/slash lists ("_/", "~", "\\"), env-var names (ALL_CAPS_SNAKE),
+    dotted file names, bare "@name" handles (_MXID_RE never fires on
+    "user:server" shapes so those survive), 6+ digit runs, quote-leading or
+    dangling-fragment tokens, spans over 30 chars.
     Config supersedes nothing: `entity_junk_words` (limbic.yaml) only
     EXTENDS the word list — the default classes always hold.
     """
@@ -72,13 +118,30 @@ def is_junk_entity(name: str, ent_type: str = "", extra_words=None) -> bool:
         return True  # pure number/price/percent/time token
     if (ent_type or "").strip().upper() in JUNK_NER_LABELS:
         return True
+    if (ent_type or "").strip().upper() == "DATE" and not _is_real_date_name(token):
+        return True  # mislabeled DATE — junk when it parses as no date
     if extra_words:
         token_l = token.lower()
         for word in extra_words:
             w = str(word).strip().lower()
             if w and token_l == w:
                 return True
-    return token.lower() in DEFAULT_JUNK_WORDS
+    if token.lower() in DEFAULT_JUNK_WORDS:
+        return True
+    # Technical-token classes (see block comment above). The MXID escape
+    # sits first: `@user:server` carries junk-shaped chars but is a real
+    # identity coordinate (identity.py fallback rules).
+    if _MXID_RE.search(token):
+        return False
+    if (_TECH_TOKEN_CHARS.search(token)
+            or _DOTTED_SUFFIX.search(token)
+            or (_ALL_CAPS_SNAKE.fullmatch(token) and "_" in token)
+            or _SIX_DIGIT_RUN.search(token)
+            or _LEADING_QUOTE.match(token)
+            or token.endswith(_TRAILING_PUNCT)
+            or len(token) > 30):
+        return True
+    return False
 
 
 def junk_matcher(extra_words=None):
