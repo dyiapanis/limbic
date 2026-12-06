@@ -319,6 +319,12 @@ def cmd_entities(args):
         print("Dry run — run again with --apply to delete.")
 
 
+def _orphan_detected(orphans: int) -> bool:
+    """Strictly-positive detection: the -1 sentinel (count FAILED) must
+    never raise the flag, and 0 means genuinely healthy."""
+    return orphans > 0
+
+
 def cmd_status(args):
     """Show provider health and config summary."""
     provider = _get_provider()
@@ -344,7 +350,9 @@ def cmd_status(args):
         "collection": getattr(storage, "_collection", "unknown"),
         "total_facts": storage.count() if storage else 0,
         "orphan_vectors": orphans,
-        "orphan_vectors_detected": bool(orphans),
+        # -1 sentinel (count failed) must never raise the flag — honest
+        # sentinel, not a positive detection (R7 combined-review MUST-FIX).
+        "orphan_vectors_detected": orphans > 0,
         "embedding": config.get("embedding", {}),
         "facts_per_turn": config.get(
             "facts_per_turn", config.get("context_budget", 20)

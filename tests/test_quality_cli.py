@@ -44,6 +44,18 @@ def _iso(days_ago: float) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
 
 
+def test_status_orphan_flag_never_lies_about_the_sentinel(tmp_path):
+    """R7 combined-review MUST-FIX: count_orphan_vectors() returns -1 when
+    the count FAILED — 'detected' must stay strictly positive, so a failed
+    count is an honest sentinel, never a fake positive (or the flag would
+    cry orphan on every transient SQL error)."""
+    cli = _load_cli()
+    assert cli._orphan_detected(-1) is False
+    assert cli._orphan_detected(0) is False
+    assert cli._orphan_detected(1) is True
+    assert cli._orphan_detected(67) is True
+
+
 def _load_cli():
     """Import cli.py without triggering limbic/__init__ (which pulls provider.py
     → agent.*, unavailable outside Hermes) — same pattern as test_model_pins."""

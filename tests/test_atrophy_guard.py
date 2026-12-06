@@ -178,7 +178,7 @@ def test_marked_fact_injections_no_longer_protect(store):
 
 
 def test_maturation_still_tracks_retrieval_count(store, engine):
-    """Sage verdict 2 companion: option (b) leaves the single counter's
+    """Reviewer verdict 2 companion: option (b) leaves the single counter's
     maturation semantics alone — track_maturity stamps matured_at when an
     unmarked fact crosses 5 via the (unchanged) Step-3 injection bump, and
     compute_activation keeps accelerating with retrieval_count."""
