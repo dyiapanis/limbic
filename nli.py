@@ -103,6 +103,9 @@ class LimbicNLI:
 
         # Load tokenizer
         self._tokenizer = Tokenizer.from_file(tokenizer_path)
+        # longest_first (default) floors each side at ~(MAX_SEQ_LENGTH-4)/2 and never
+        # truncates the shorter side of a pair; audit F1's "0-token hypothesis" is
+        # unreachable (real-tokenizer probe, 2026-12-06).
         self._tokenizer.enable_truncation(max_length=MAX_SEQ_LENGTH)
 
         # Load label mapping from config.json

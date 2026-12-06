@@ -177,17 +177,9 @@ class LimbicMemoryProvider(MemoryProvider):
         self._centroid_write_count: dict[str, int] = {}
         self._centroid_distances: dict[str, list[float]] = {}  # per-user sorted distance distribution
 
-        # Telemetry counters (observability)
-        self._prefetch_latencies: list[float] = []           # ms per prefetch call
-        self._embed_cache_hits = 0
-        self._embed_cache_misses = 0
-        self._centroid_cache_hits = 0
-        self._centroid_cache_misses = 0
+        # Ops health counters (drives reindex/rescue decisions)
         self._atrophy_marked_count = 0
         self._atrophy_swept_count = 0
-        self._component_scores: dict[str, list[float]] = {   # embedding/trust/activation contributions
-            "embedding": [], "trust": [], "activation": []
-        }
 
         # In-process DB maintenance counters (replaces external cron optimize)
         self._prefetch_count = 0  # incremented every prefetch() call
@@ -456,6 +448,28 @@ class LimbicMemoryProvider(MemoryProvider):
     # the string: straight, curly, single and double.
     _QUOTE_OPENERS = "\"'\u201c\u201d\u2018\u2019"
 
+    # R3 (audit F4) write-path gate: verbatim non-memory artifacts — task
+    # -board card text pasted as a fact, dispatcher notices, document bodies
+    # (README/plugin docs) with no memory content. Audit: ~7% of the facts
+    # in the largest store were these. Mechanical, high precision: refusal
+    # fires on structural corroboration only, never on a bare prefix —
+    #   board leg: ≥2 board-notice key lines (our own wrapper vocabulary,
+    #     the same doctrine as the host-frame list: "Assignee:", "Status:",
+    #     "Parent task results", …) — verbatim board text;
+    #   document legs: markdown heading dumps above the split threshold with
+    #     no durable marker (fragment-gate escape doctrine — an organic
+    #     heading-led memory like "# Renew passport in June 2026" survives;
+    #     a dump citing dates inside the artifact is still refused by the
+    #     board leg when it carries board scaffolding).
+    _BOARD_KEY_LINE_RE = re.compile(
+        r"^[^\S\n]*#*\s*(?:Assignee:|Status:|Title:|Priority:|Acceptance"
+        r"|Parent task results|Comment thread|comment from worker|comment thread"
+        r"|Recent work|do NOT merge|Branch from main)",
+        re.M,
+    )
+    _DOC_HEADING_LINE_RE = re.compile(r"^#{1,6} ", re.M)
+    _KANBAN_LEAD = "[kanban] Task"
+
     def _make_principal_re(self):
         """Known-principal name matcher from the identity manifest.
 
@@ -516,6 +530,35 @@ class LimbicMemoryProvider(MemoryProvider):
         if principal and principal.search(text):
             return True
         return bool(self._REQUEST_INTENT_RE.search(text))
+
+    def _non_memory_verdict(self, content: str) -> str | None:
+        """Reason string when content is a verbatim non-memory artifact.
+
+        R3 (audit F4): mechanical, precision-first refusal of verbatim
+        board scaffolding (≥2 of the gateway's own board-notice key lines —
+        the host-frame doctrine applied to pasted card text) and of
+        document dumps (markdown headings at/above the split threshold).
+        The document legs keep the fragment-gate durable-marker escape:
+        an organic heading-led memory like "# Renew passport in June
+        2026" survives; only marker-free dumps at/over the split
+        threshold are refused (splitter could not rescue them — they are
+        one document, not multiple facts).
+        """
+        text = content.strip()
+        if not text:
+            return None
+        if text.startswith(self._KANBAN_LEAD):
+            return "task-dispatcher notice is verbatim host output"
+        if len(self._BOARD_KEY_LINE_RE.findall(text)) >= 2:
+            return "verbatim board-card text is not a fact"
+        if len(text) < int(self._config.get("split_threshold_chars", 700)):
+            return None
+        if self._has_durable_marker(text):
+            return None
+        if (text.startswith("#")
+                or len(self._DOC_HEADING_LINE_RE.findall(text)) >= 2):
+            return "markdown document dump is not a fact"
+        return None
 
     def remember(self, content: str, user_id: str | None = None,
                  session_id: str | None = None,
@@ -616,11 +659,22 @@ class LimbicMemoryProvider(MemoryProvider):
                       "[IMPORTANT: Background process",
                       "background process results arrived while this session was busy",
                       "[Background process proc_",
-                      "[ASYNC DELEGATION BATCH COMPLETE"):
+                      "[ASYNC DELEGATION BATCH COMPLETE",
+                      "[kanban] Task"):
             if frame in content:
                 logger.info("limbic: rejected host-frame text (len=%d)", len(content))
                 return {"status": "rejected_host_frame",
                         "reason": "session framing text is not a fact"}
+
+        # R3 (audit F4) write-path gate: refuse verbatim non-memory
+        # artifacts (board-card text, dispatcher notices, document bodies)
+        # before the fragment gate/splitter. Structural corroboration only;
+        # class rides in the reason for the post-deploy rejection-log review.
+        not_memory = self._non_memory_verdict(content)
+        if not_memory is not None:
+            logger.info("limbic: rejected non-memory content (len=%d, class=%s)",
+                        len(content), not_memory)
+            return {"status": "rejected_not_memory", "reason": not_memory}
 
         # Fragment gate (sprint C6 — the plan's 40-char threshold absorbed
         # into this gate, not a parallel mechanism).
@@ -706,7 +760,13 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
-            return {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            # Ceiling contradiction (R2): dedup ONLY the write. Owner order
+            # 2026-12-06 stripped telemetry — no evidence record ships; the
+            # bare flag still rides the return.
+            out = {"status": "deduplicated", "fact_id": scan["dedup_fact_id"]}
+            if scan["contradicted_ids"]:
+                out["contradicted_ids"] = scan["contradicted_ids"]
+            return out
         contradicted_ids = scan["contradicted_ids"]
 
         # Bayesian surprise — how novel is this fact? Archive-provenance facts
@@ -765,7 +825,12 @@ class LimbicMemoryProvider(MemoryProvider):
         exist yet, which is the sibling exclusion).
 
         The flow runs NLI at every similarity band above 0.60 and branches
-        on the label:
+        on the label. A cosine ceiling precedes the NLI: at ≥ 0.95 the
+        embedding has already answered "same memory" — the band where the
+        cross-encoder is least trustworthy — so the write is treated as a
+        duplicate of the closest existing fact regardless of the NLI label
+        (a contradiction there only flags the dedup return). The NLI stays
+        the arbiter for the 0.60→0.95 bands:
 
           contradiction → store correction + penalise old fact's trust
           entailment    → consistent — no penalty (store new fact normally)
@@ -774,12 +839,17 @@ class LimbicMemoryProvider(MemoryProvider):
             >0.70  → deduplicate (same topic, not related = redundant)
             >0.60  → no action (related but distinct — store normally)
 
-        Contradictions are NEVER deduplicated. Penalties on pre-existing
+        Contradictions are NEVER deduplicated inside the 0.60→0.95 band.
+        Penalties on pre-existing
         facts are applied immediately (same semantics as this path always
         had); the return carries the decision about the CANDIDATE only:
             {"decision": "store"} — "contradicted_ids" to link once the
                                     candidate has a fact_id
-            {"decision": "dedup"} — candidate redundant; "dedup_fact_id"
+            {"decision": "dedup"} — candidate redundant; "dedup_fact_id";
+                                    a ceiling pair may also carry
+                                    "contradicted_ids" as a bare flag —
+                                    no link pair exists (contradictions
+                                    JOIN two real facts)
         """
         should_deduplicate = False
         dedup_fact_id = None
@@ -800,6 +870,46 @@ class LimbicMemoryProvider(MemoryProvider):
 
             if similarity <= 0.60:
                 continue  # too dissimilar — no action
+
+            # Cosine ceiling (audit F3): at ≥ 0.95 the embedding has already
+            # answered "same memory" — the band where the cross-encoder is
+            # least trustworthy — and duplicate pairs (cosine 0.978) were
+            # stored for months because the NLI label outranked cosine. The
+            # write dedups against the closest fact at or above 0.95 before
+            # the NLI is consulted. One classify() is still spent: a
+            # contradiction verdict PLUS an explicit correction cue demotes
+            # the corrected fact (owner ruling 2026-12-06 — corrections
+            # demote everywhere); a bare verdict changes nothing, because
+            # near-identical text is the cross-encoder's least reliable
+            # band and the same verdict below 0.95 already carries its own
+            # penalty path. NLI stays sovereign in the 0.60→0.95 bands.
+            if similarity >= 0.95:
+                should_deduplicate = True
+                dedup_fact_id = existing["fact_id"]
+                if self._nli and existing_content:
+                    if self._nli.classify(existing_content, content) == "contradiction":
+                        contradicted_ids.append(existing["fact_id"])
+                        if cued_correction and self._trust is not None:
+                            # Same dock as the sub-ceiling correction band:
+                            # floor-limited, and min() never raises an
+                            # already-lower fact. The correction WORDING, not
+                            # the bare label, is the demote trigger here.
+                            new_trust = max(
+                                min(old_trust, self._trust.correction_floor_value()),
+                                old_trust - self._trust.correction_penalty_value(),
+                            )
+                            self._storage.update(existing["fact_id"], trust_score=new_trust)
+                            self._check_organic_atrophy(
+                                existing["fact_id"], new_trust,
+                                existing.get("last_retrieved"),
+                                created_at=existing.get("created_at"),
+                            )
+                            logger.info(
+                                "limbic: cosine-ceiling correction demotes fact %d "
+                                "trust %.2f → %.2f (similarity %.2f)",
+                                existing["fact_id"], old_trust, new_trust, similarity,
+                            )
+                break
 
             # Run NLI for all bands above 0.60. The NLI model is noisy on
             # unrelated pairs (probed: benign pairs mislabelled contradiction),
@@ -992,7 +1102,6 @@ class LimbicMemoryProvider(MemoryProvider):
             # Check if we need to recompute the centroid
             write_count = self._centroid_write_count.get(user_id, 0)
             if write_count == 0 or write_count >= 100 or user_id not in self._centroid_cache:
-                self._centroid_cache_misses += 1
                 # F10/F11: numpy bulk path — one query, float32 blobs into a
                 # matrix, centroid + distance distribution vectorised. Any
                 # unavailability (no matrix method, no numpy, ragged dims)
@@ -1042,7 +1151,6 @@ class LimbicMemoryProvider(MemoryProvider):
                     distances.sort()
                     self._centroid_distances[user_id] = distances
             else:
-                self._centroid_cache_hits += 1
                 centroid = self._centroid_cache.get(user_id)
                 distances = self._centroid_distances.get(user_id, [])
 
@@ -1142,27 +1250,6 @@ class LimbicMemoryProvider(MemoryProvider):
 
     # ── Retrieval (Thalamus) ───────────────────────────────────────
 
-    def _bump(self, key: str) -> None:
-        """Recall outcome counter (fails soft, never breaks recall)."""
-        if self._storage:
-            try:
-                self._storage.bump_metric(key)
-            except Exception:
-                pass
-
-    def _recall_metrics(self) -> dict:
-        """Abstention watch — calibration drift is visible here (see
-        eval/calibration.json for the record that chose the floor).
-        Counters are install-wide, not per-user."""
-        try:
-            m = self._storage.get_metrics() if self._storage else {}
-        except Exception:
-            m = {}
-        total = m.get("recall_total", 0)
-        abstain = m.get("recall_abstain", 0)
-        return {"scope": "install-wide", "total": total, "abstained": abstain,
-                "abstention_rate": round(abstain / total, 4) if total else None}
-
     def _abstain_lane(self, query: str, user_id: str, session_id: str,
                       top_row: dict) -> str:
         """Which retrieval lane produced the near-miss — diagnostic only,
@@ -1254,7 +1341,6 @@ class LimbicMemoryProvider(MemoryProvider):
             kept = _apply_surface_budget([{"content": excerpt}])
             if not kept or not kept[0]["content"]:
                 return None
-            self._bump("echo_served")
             # The served excerpt authorises exactly one archive-provenance
             # write-back for this user (consumer: remember(source="archive")).
             self._pending_echo[uid] = True
@@ -1285,9 +1371,7 @@ class LimbicMemoryProvider(MemoryProvider):
         results = self._search(query, uid, session_id=session_id or "")
         if self._trust is None:
             return {"error": "Limbic not initialised", "results": [], "count": 0}
-        self._bump("recall_total")
         if not results:
-            self._bump("recall_abstain")
             floor = self._trust.get("recall_confidence_floor")
             resp: dict = {"results": [], "count": 0,
                           "status": "no_confident_match", "top_score": 0.0,
@@ -1310,7 +1394,6 @@ class LimbicMemoryProvider(MemoryProvider):
         conf_floor = trust.get("recall_confidence_floor")
         top = max(float(r.get("relevance", r.get("composite_score", 0.0)) or 0.0) for r in results)
         if top < conf_floor:
-            self._bump("recall_abstain")
             top_row = max(results, key=lambda r: float(
                 r.get("relevance", r.get("composite_score", 0.0)) or 0.0))
             resp = {"results": [], "count": 0, "status": "no_confident_match",
@@ -1552,21 +1635,6 @@ class LimbicMemoryProvider(MemoryProvider):
             fact["effective_trust"] = trust_score  # kept for observability/logging
             fact["activation"] = activation
 
-            # Dominance + observability. With relevance mandatory, embedding
-            # always dominates what surfaces; trust is reported as the damping
-            # it actually applies, so the adaptation signal stays honest.
-            emb_contribution = emb_score * (1.0 - trust_weight * (1.0 - trust_score))
-            trust_contribution = emb_score * trust_weight * trust_score
-            act_contribution = 0.0
-
-            # Record component contribution for observability (rolling window of 500)
-            self._component_scores["embedding"].append(emb_contribution)
-            self._component_scores["trust"].append(trust_contribution)
-            self._component_scores["activation"].append(act_contribution)
-            for key in self._component_scores:
-                if len(self._component_scores[key]) > 500:
-                    self._component_scores[key] = self._component_scores[key][-500:]
-
             scored.append(fact)
 
         # Relevance floor gating
@@ -1623,18 +1691,13 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Called before each LLM call. Returns context block or empty string."""
-        import time
-        start_ts = time.perf_counter()
-
         if not self._initialised:
             logger.warning("limbic: prefetch skipped — not initialised")
-            self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
             return ""
 
         uid = self._get_user_id(session_id)
         if uid is None:
             logger.warning("limbic: prefetch skipped — no user_id (session=%s)", session_id)
-            self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
             return ""
 
         # Step 1: Evaluate trust signals from previous turn
@@ -1654,7 +1717,6 @@ class LimbicMemoryProvider(MemoryProvider):
             if top_rel < trust.get("recall_confidence_floor"):
                 logger.info("limbic: prefetch abstained (top relevance %.3f < %.3f)",
                             top_rel, trust.get("recall_confidence_floor"))
-                self._prefetch_latencies.append((time.perf_counter() - start_ts) * 1000)
                 return ""
 
         # Surface budget: rank-ordered hard cap on surfaced tokens, cut
@@ -1767,13 +1829,6 @@ class LimbicMemoryProvider(MemoryProvider):
             context_parts.extend(fact_lines)
 
         context = "\n".join(context_parts)
-
-        # Record latency before returning
-        elapsed_ms = (time.perf_counter() - start_ts) * 1000
-        self._prefetch_latencies.append(elapsed_ms)
-        # Keep only last 1000 measurements (rolling window ~1 day at 50 turns)
-        if len(self._prefetch_latencies) > 1000:
-            self._prefetch_latencies = self._prefetch_latencies[-1000:]
 
         return f"<limbic-context>\n{context}\n</limbic-context>"
 
@@ -2060,9 +2115,11 @@ class LimbicMemoryProvider(MemoryProvider):
         Facts are marked during temporal decay (and at write time) when their
         trust decays below the threshold. After a grace period they are
         physically deleted from the database — except the C4 reap-guard cohort:
-        retrieval_count >= 5, unresolved contradiction links, and the
-        configured reap_guard_excludes (chain-collateral facts blessed for
-        retention) are never reaped here.
+        unresolved contradiction links and the configured reap_guard_excludes
+        (chain-collateral facts blessed for retention) are never reaped here.
+        F6 (audit 2026-12, option (b)): retrieval_count no longer exempts a
+        marked fact — its count is passively injected, so it cannot buy reap
+        protection; maturation still tracks the same counter.
         """
         if not self._storage:
             return
@@ -2356,7 +2413,6 @@ class LimbicMemoryProvider(MemoryProvider):
                         "enabled": bool(self._entity_extractor and self._entity_extractor.available),
                         "languages": getattr(self._entity_extractor, "_languages", None),
                     },
-                    "recall": self._recall_metrics(),
                 }
             else:
                 # Aggregate stats across all users
@@ -2369,25 +2425,6 @@ class LimbicMemoryProvider(MemoryProvider):
 
                 total = self._storage.count()
 
-                # Telemetry summary
-                latencies = self._prefetch_latencies
-                prefetch_avg = round(sum(latencies) / len(latencies), 2) if latencies else 0
-                prefetch_max = round(max(latencies), 2) if latencies else 0
-                prefetch_count = len(latencies)
-
-                embed_total = self._embed_cache_hits + self._embed_cache_misses
-                embed_hit_rate = round(self._embed_cache_hits / embed_total, 3) if embed_total > 0 else 0
-
-                centroid_total = self._centroid_cache_hits + self._centroid_cache_misses
-                centroid_hit_rate = round(self._centroid_cache_hits / centroid_total, 3) if centroid_total > 0 else 0
-
-                # Component dominance (last 500 scores)
-                def _avg(l):
-                    return round(sum(l) / len(l), 4) if l else 0
-                component_dominance = {
-                    k: _avg(v) for k, v in self._component_scores.items()
-                }
-
                 return {
                     "total_facts": total,
                     "users": per_user,
@@ -2397,21 +2434,6 @@ class LimbicMemoryProvider(MemoryProvider):
                         "enabled": bool(self._entity_extractor and self._entity_extractor.available),
                         "languages": getattr(self._entity_extractor, "_languages", None),
                     },
-                    "recall": self._recall_metrics(),
-                    "telemetry": {
-                        "prefetch_calls": prefetch_count,
-                        "prefetch_avg_ms": prefetch_avg,
-                        "prefetch_max_ms": prefetch_max,
-                        "embed_cache_hit_rate": embed_hit_rate,
-                        "embed_cache_hits": self._embed_cache_hits,
-                        "embed_cache_misses": self._embed_cache_misses,
-                        "centroid_cache_hit_rate": centroid_hit_rate,
-                        "centroid_cache_hits": self._centroid_cache_hits,
-                        "centroid_cache_misses": self._centroid_cache_misses,
-                        "atrophy_marked_count": self._atrophy_marked_count,
-                        "atrophy_swept_count": self._atrophy_swept_count,
-                        "component_dominance": component_dominance,
-                    }
                 }
         except Exception as e:
             logger.debug("limbic: stats query failed: %s", e)
