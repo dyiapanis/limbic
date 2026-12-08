@@ -33,6 +33,7 @@ Why not embeddings for contradiction detection:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import os
 import threading
@@ -115,7 +116,16 @@ class LimbicNLI:
         model_path = os.path.join(self._cache_dir, "model.onnx")
         tokenizer_path = os.path.join(self._cache_dir, "tokenizer.json")
 
-        if not os.path.exists(model_path):
+        # Self-heal any missing pinned file, not only the ONNX engine: an aux
+        # file whose download failed once (or was never retried because
+        # model.onnx already existed) otherwise stays missing forever, and the
+        # label map then falls back to hardcoded defaults.
+        from .model_pins import model_pin
+        needed = {k.rsplit("/", 1)[-1] for k in model_pin(NLI_MODEL_ID)["files"]}
+        missing = [f for f in sorted(needed)
+                   if not os.path.exists(os.path.join(self._cache_dir, f))]
+        if missing:
+            logger.info("limbic NLI: cache incomplete (%s) — downloading", ", ".join(missing))
             self._download_model()
 
         if not os.path.exists(model_path):
@@ -155,7 +165,7 @@ class LimbicNLI:
         """Download ONNX model files from HuggingFace at a PINNED revision with sha256 checks."""
         os.makedirs(self._cache_dir, exist_ok=True)
 
-        from .embeddings import _urlretrieve_atomic, OnnxEmbedder
+        from .embeddings import _download_pinned, OnnxEmbedder
         from .model_pins import model_pin, is_sha1_blob
         pin = model_pin(NLI_MODEL_ID)
         rev = pin["revision"]
@@ -172,6 +182,7 @@ class LimbicNLI:
             "config.json",
         ]
 
+        failed: list[str] = []
         for fname in files:
             dest = os.path.join(self._cache_dir, fname)
             # Pin keys are HF-tree paths: the ONNX engine is LFS-pinned at
@@ -184,10 +195,21 @@ class LimbicNLI:
                     continue
             url = f"{base_url}/{fname}" if fname == "model.onnx" else f"{root_url}/{fname}"
             logger.info("limbic NLI: downloading %s (%.0fMB total model)...", fname, MODEL_SIZE_GB * 1024)
-            _urlretrieve_atomic(url, dest,
-                                expect_sha256=None if is_sha1_blob(expect) else expect)
+            try:
+                _download_pinned(url, dest, expect, f"NLI/{fname}")
+            except (OSError, RuntimeError, http.client.HTTPException) as e:
+                # One unavailable aux file must not abort the rest of the list:
+                # the engine may already be present and usable without it.
+                # Narrow on purpose: a NameError/KeyError from a refactor has to
+                # surface instead of being logged as a failed download.
+                logger.error("limbic NLI: %s not downloaded: %s", fname, e)
+                failed.append(fname)
 
-        logger.info("limbic NLI: all model files verified at pinned revision %s", rev[:12])
+        if failed:
+            logger.warning("limbic NLI: %d file(s) still missing at pinned revision %s: %s",
+                           len(failed), rev[:12], ", ".join(failed))
+        else:
+            logger.info("limbic NLI: all model files verified at pinned revision %s", rev[:12])
 
     @staticmethod
     def _load_label_map(config_path: str) -> dict[int, str]:

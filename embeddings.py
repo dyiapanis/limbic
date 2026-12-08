@@ -16,6 +16,7 @@ depend on it.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import os
 import threading
@@ -169,6 +170,35 @@ def _urlretrieve_atomic(url: str, dest: str, min_bytes: int = 1024,
             socket.setdefaulttimeout(None)
 
 
+def _download_pinned(url: str, dest: str, expect: str, label: str = "") -> None:
+    """Download one pinned file and verify it against its pin.
+
+    sha1 (git-blob oid) pins mark plain, small files — some tokenizer_config.json
+    are 565 bytes. The torn-download size floor in `_urlretrieve_atomic` is meant
+    for unpinned downloads and would reject those as "too small", so it is off
+    for them and the pin verification is the integrity check instead.
+
+    Raises when the downloaded bytes do not match the pin; the file is removed
+    first, so the caller can treat the failure as "still missing".
+    """
+    from .model_pins import is_sha1_blob
+    sha1_pin = is_sha1_blob(expect)
+    # The pin is the integrity check, so the torn-download size floor stays off
+    # for both shapes (a sha256 pin forces it off inside _urlretrieve_atomic).
+    _urlretrieve_atomic(
+        url, dest,
+        min_bytes=0,
+        expect_sha256=None if sha1_pin else expect,
+    )
+    if sha1_pin:
+        name = label or os.path.basename(dest)
+        # _urlretrieve_atomic only verifies sha256; the git-blob oid is checked
+        # here, and the file is removed on a mismatch.
+        OnnxEmbedder._verify_cached(dest, expect, True, name)
+        if not os.path.exists(dest):
+            raise RuntimeError(f"sha1 blob-oid mismatch for {url} — refusing to cache")
+
+
 class OnnxEmbedder(LimbicEmbedder):
     """Bundled ONNX embedding model. Runs in-process on CPU.
 
@@ -240,7 +270,15 @@ class OnnxEmbedder(LimbicEmbedder):
         model_path = os.path.join(self._cache_dir, self._MODEL_FILE)
         tokenizer_path = os.path.join(self._cache_dir, "tokenizer.json")
 
-        if not os.path.exists(model_path):
+        # Self-heal any missing pinned file, not only the ONNX engine: an aux
+        # file whose download failed once (or was never retried because the
+        # engine already existed) otherwise stays missing forever.
+        from .model_pins import model_pin
+        needed = {k.rsplit("/", 1)[-1] for k in model_pin(EMBEDDING_MODEL_ID)["files"]}
+        missing = [f for f in sorted(needed)
+                   if not os.path.exists(os.path.join(self._cache_dir, f))]
+        if missing:
+            logger.info("limbic: cache incomplete (%s) — downloading", ", ".join(missing))
             self._download_model()
 
         if not os.path.exists(model_path):
@@ -284,6 +322,7 @@ class OnnxEmbedder(LimbicEmbedder):
         onnx_files = [
             self._MODEL_FILE,
         ]
+        failed: list[str] = []
         for fname in onnx_files:
             dest = os.path.join(self._cache_dir, fname)
             expect = file_hashes[f"onnx/{fname}"]
@@ -296,8 +335,13 @@ class OnnxEmbedder(LimbicEmbedder):
                 "limbic: downloading %s (%.1fGB total model)...",
                 fname, EMBEDDING_MODEL_SIZE_GB,
             )
-            _urlretrieve_atomic(url, dest,
-                                expect_sha256=None if is_sha1_blob(expect) else expect)
+            try:
+                _download_pinned(url, dest, expect, fname)
+            except (OSError, RuntimeError, http.client.HTTPException) as e:
+                # One unavailable file must not abort the rest of the list: the
+                # engine alone is usable, the aux files are not.
+                logger.error("limbic: %s not downloaded: %s", fname, e)
+                failed.append(fname)
 
         # Tokenizer and config files — at repository root
         root_files = [
@@ -316,10 +360,17 @@ class OnnxEmbedder(LimbicEmbedder):
                     continue
             url = f"{root_url}/{fname}"
             logger.info("limbic: downloading %s...", fname)
-            _urlretrieve_atomic(url, dest,
-                                expect_sha256=None if is_sha1_blob(expect) else expect)
+            try:
+                _download_pinned(url, dest, expect, fname)
+            except (OSError, RuntimeError, http.client.HTTPException) as e:
+                logger.error("limbic: %s not downloaded: %s", fname, e)
+                failed.append(fname)
 
-        logger.info("limbic: embedding model files verified at pinned revision %s", rev[:12])
+        if failed:
+            logger.warning("limbic: %d file(s) still missing at pinned revision %s: %s",
+                           len(failed), rev[:12], ", ".join(failed))
+        else:
+            logger.info("limbic: embedding model files verified at pinned revision %s", rev[:12])
 
     def _gc_cache(self):
         """Delete cache-dir files not in the pin manifest (stale orphans from a
