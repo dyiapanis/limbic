@@ -35,9 +35,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 from typing import Optional
 
-from .embeddings import OnnxEmbedder  # module-level: _ensure_model/_download_model reference this name
+from .embeddings import (  # module-level: _ensure_model/_download_model reference these names
+    OnnxEmbedder,
+    engine_load_lock,
+    shared_engine_get,
+    shared_engine_key,
+    shared_engine_put,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,7 @@ class LimbicNLI:
         self._cache_hits = 0
         self._cache_misses = 0
         self._cache_dir = cache_dir or self._default_cache_dir()
+        self._init_lock = threading.Lock()
 
     @staticmethod
     def _default_cache_dir() -> str:
@@ -75,10 +83,28 @@ class LimbicNLI:
         return os.path.join(os.path.expanduser("~"), ".cache", "limbic", "nli")
 
     def _ensure_model(self):
-        """Download and load the ONNX model on first use."""
+        """Load the ONNX model once per process and share it with every instance.
+
+        Mirrors OnnxEmbedder: the first instance loads while holding that model file's
+        per-key load lock (N agents cost one load, not N), and a failed load assigns
+        nothing and publishes nothing, so the next instance retries.
+        """
         if self._session is not None:
             return
+        with self._init_lock:
+            if self._session is not None:  # re-check under lock (loader race)
+                return
+            key = shared_engine_key(os.path.join(self._cache_dir, "model.onnx"))
+            with engine_load_lock(key):
+                engine = shared_engine_get(key)
+                if engine is None:
+                    self._load_model_locked()
+                    shared_engine_put(key, (self._session, self._tokenizer, self._label_map))
+                    return
+            self._session, self._tokenizer, self._label_map = engine
 
+    def _load_model_locked(self):
+        """Download and load the ONNX model. Caller holds this model file's per-key load lock."""
         try:
             import onnxruntime as ort
             from tokenizers import Tokenizer
@@ -95,26 +121,30 @@ class LimbicNLI:
         if not os.path.exists(model_path):
             raise RuntimeError(f"limbic NLI: model file not found at {model_path}")
 
-        # Load ONNX session
-        self._session = ort.InferenceSession(
+        # Load session, tokenizer and label map into locals first: a half-built instance
+        # would otherwise keep a session with no tokenizer and answer "neutral" for the
+        # rest of the process.
+        session = ort.InferenceSession(
             model_path,
             providers=["CPUExecutionProvider"],
         )
 
-        # Load tokenizer
-        self._tokenizer = Tokenizer.from_file(tokenizer_path)
+        tokenizer = Tokenizer.from_file(tokenizer_path)
         # longest_first (default) floors each side at ~(MAX_SEQ_LENGTH-4)/2 and never
         # truncates the shorter side of a pair; audit F1's "0-token hypothesis" is
         # unreachable (real-tokenizer probe, 2026-12-06).
-        self._tokenizer.enable_truncation(max_length=MAX_SEQ_LENGTH)
+        tokenizer.enable_truncation(max_length=MAX_SEQ_LENGTH)
 
-        # Load label mapping from config.json
         config_path = os.path.join(self._cache_dir, "config.json")
-        self._label_map = self._load_label_map(config_path)
+        label_map = self._load_label_map(config_path)
 
+        self._session = session
+        self._tokenizer = tokenizer
+        self._label_map = label_map
         logger.info("limbic NLI: model loaded (labels=%s)", self._label_map)
 
-        # Cache GC — every start (not only download), same policy as the embedder:
+        # Cache GC — once per process (this runs on the instance that loads), same
+        # policy as the embedder:
         # drop files not in the pin manifest. Pin keys mix "onnx/model.onnx" and
         # root names; cache layout is flat.
         from .model_pins import model_pin
