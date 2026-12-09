@@ -13,6 +13,8 @@ import os
 import sys
 import types
 
+import pytest
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -92,3 +94,21 @@ def _real_agent_available():
 _install_hermes_compat_shim()
 _install_limbic_package()
 sys.path.insert(0, REPO_ROOT)
+
+
+@pytest.fixture(autouse=True)
+def _reset_shared_engines():
+    """Every test starts and ends with an empty ONNX engine registry.
+
+    The registry is process-wide module state, so an entry left by one test file (the
+    loader-race test registers a fake engine with no tokenizer) would be inherited by
+    the next one.
+    """
+    try:
+        from limbic.embeddings import _SHARED_ENGINES
+    except Exception:  # package not importable in this checkout: nothing to reset
+        yield
+        return
+    _SHARED_ENGINES.clear()
+    yield
+    _SHARED_ENGINES.clear()
