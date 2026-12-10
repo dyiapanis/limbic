@@ -181,7 +181,7 @@ See [SPEC.md](./SPEC.md) for the full architecture — data model, lifecycle mec
 
 Hermes Agent runs at ~1 GB RAM / 1 CPU / 500 MB disk **per gateway process** — on the multiplex gateway one process serves many profiles, so base RAM does not scale per profile (measured: ~2.2 GB resident on a 16-core/13 GB host with 8 profiles in one process, before memory models load). Limbic adds:
 
-- **RAM (per process):** ~700 MB once the memory is active — one ONNX engine per model file, shared by every profile and agent in the process and loaded lazily on the first memory call; profiles do not each pay the model cost. Per-profile growth after that is SQLite cache plus `limbic.db`. The NLI cross-encoder loads lazily on the first contradiction check and adds to the shared cost once.
+- **RAM:** most of it is shared. The ONNX model engines load once per process and are shared by every profile and agent — Arctic embedder ~700 MB in RAM (570 MB int8 on disk), the NLI cross-encoder ~430 MB added by the first contradiction check; the spaCy/thinc library stack (~565 MB) joins once when the first entity extraction runs. What is genuinely **per profile:** a lean entity-extraction pipeline (~50 MB, tok2vec + ner only) plus its SQLite cache and `limbic.db`, created on that profile's first memory write.
 - **Disk (shared):** ~1 GB model cache, downloaded once for ALL profiles (Arctic int8 ~570 MB + NLI ~430 MB). The English NER pipeline ships inside the plugin (~15 MB, no download). Per profile, the only growth is `limbic.db` — a few MB per 1,000 memories.
 - **CPU (shared):** 2 cores recommended. Embedding is ~17–19 ms int8 ONNX on CPU (measured on a minimalist non-GPU server); the NLI gate runs at write time only. No GPU.
 
