@@ -179,9 +179,9 @@ See [SPEC.md](./SPEC.md) for the full architecture — data model, lifecycle mec
 
 ## Hardware Requirements
 
-Hermes Agent runs at 1 GB RAM / 1 CPU / 500 MB disk. Limbic adds:
+Hermes Agent runs at ~1 GB RAM / 1 CPU / 500 MB disk **per gateway process** — on the multiplex gateway one process serves many profiles, so base RAM does not scale per profile (measured: ~2.2 GB resident on a 16-core/13 GB host with 8 profiles in one process, before memory models load). Limbic adds:
 
-- **RAM (per profile):** ~700 MB resident once the memory is active — each profile loads its own ONNX embedder session; sessions are not shared across profiles. The NLI cross-encoder loads lazily on the first contradiction check and adds to that.
+- **RAM (per process):** ~700 MB once the memory is active — one ONNX engine per model file, shared by every profile and agent in the process and loaded lazily on the first memory call; profiles do not each pay the model cost. Per-profile growth after that is SQLite cache plus `limbic.db`. The NLI cross-encoder loads lazily on the first contradiction check and adds to the shared cost once.
 - **Disk (shared):** ~1 GB model cache, downloaded once for ALL profiles (Arctic int8 ~570 MB + NLI ~430 MB). The English NER pipeline ships inside the plugin (~15 MB, no download). Per profile, the only growth is `limbic.db` — a few MB per 1,000 memories.
 - **CPU (shared):** 2 cores recommended. Embedding is ~17–19 ms int8 ONNX on CPU (measured on a minimalist non-GPU server); the NLI gate runs at write time only. No GPU.
 
