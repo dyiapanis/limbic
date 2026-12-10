@@ -181,7 +181,10 @@ See [SPEC.md](./SPEC.md) for the full architecture — data model, lifecycle mec
 
 Hermes Agent runs at ~1 GB RAM / 1 CPU / 500 MB disk **per gateway process** — on the multiplex gateway one process serves many profiles, so base RAM does not scale per profile (measured: ~2.2 GB resident on a 16-core/13 GB host with 8 profiles in one process, before memory models load). Limbic adds:
 
-- **RAM:** most of it is shared. The ONNX model engines load once per process and are shared by every profile and agent — Arctic embedder ~700 MB in RAM (570 MB int8 on disk), the NLI cross-encoder ~430 MB added by the first contradiction check; the spaCy/thinc library stack (~565 MB) joins once when the first entity extraction runs. What is genuinely **per profile:** a lean entity-extraction pipeline (~50 MB, tok2vec + ner only) plus its SQLite cache and `limbic.db`, created on that profile's first memory write.
+- **RAM — paid once per running Hermes, no matter how many agents or profiles:** the model engines are loaded once and every agent and profile reuses them. Arctic embedder ~700 MB in RAM (570 MB int8 on disk), loaded on the first memory call; NLI contradiction gate ~430 MB, loaded by the first contradiction check; spaCy library stack ~565 MB, when the first entity extraction runs. Adding agents or profiles does not repeat any of these.
+- **RAM — per profile with active memory:** a lean entity-extraction pipeline (~50 MB, tok2vec + ner only), its SQLite cache, and `limbic.db` growth (a few MB per 1,000 memories), created on that profile's first memory write.
+
+**Worked example:** single Hermes install with memory fully exercised (embedder + NLI + NER all loaded): ~1 GB Hermes base + ~1.7 GB shared model stack + ~50 MB × active profiles → about **2.75 GB for one profile**, and the same ~2.75 GB for one profile running ten subagents — agent count does not move the number.
 - **Disk (shared):** ~1 GB model cache, downloaded once for ALL profiles (Arctic int8 ~570 MB + NLI ~430 MB). The English NER pipeline ships inside the plugin (~15 MB, no download). Per profile, the only growth is `limbic.db` — a few MB per 1,000 memories.
 - **CPU (shared):** 2 cores recommended. Embedding is ~17–19 ms int8 ONNX on CPU (measured on a minimalist non-GPU server); the NLI gate runs at write time only. No GPU.
 
