@@ -2509,11 +2509,15 @@ class LimbicMemoryProvider(MemoryProvider):
                     continue
                 extracted.append(content)
             elif role == "assistant" and msg.get("tool_calls"):
-                # Assistant tool results may contain valuable findings
-                for tc in msg["tool_calls"]:
-                    result = tc.get("result", "")
-                    if result and len(result) > 50:
-                        extracted.append(result[:500])  # cap length
+                # the tool-call envelope itself (id/args) carries no result text;
+                # Hermes returns tool output in separate role="tool" messages, so
+                # nothing is extracted here — kept only to skip user-branch
+                continue
+            elif role == "tool":
+                # Hermes delivers tool output as role="tool" messages whose
+                # content IS the result text (tool_calls[].result is never set).
+                if len(content) > 50:
+                    extracted.append(content[:500])  # cap length
 
         for item in extracted[:3]:  # limit auto-extraction to 3 per compression
             # Skip if too similar to existing facts (light dedup)
