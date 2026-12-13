@@ -72,7 +72,7 @@ guardians can't delete a guarded user's memories — only your own can be remove
 - Models cache: `~/.cache/huggingface/` + `~/.cache/limbic/` (or profile cache)
 - Config: `~/.hermes/profiles/<name>/config.yaml` + `limbic.yaml`
 
-No `pip install` outside Hermes — plugin manager creates its own venv and installs `pip_dependencies` there. `hermes limbic setup` downloads models with progress; no manual venv.
+No `pip install` outside Hermes — plugin manager creates its own venv and installs the dependencies declared in `pyproject.toml` there. `hermes limbic setup` downloads models with progress; no manual venv.
 
 ## What happens during `hermes update`?
 

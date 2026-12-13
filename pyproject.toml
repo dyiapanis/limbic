@@ -1,0 +1,17 @@
+[project]
+name = "limbic-memory"
+# Inert PM dependency-member placeholder; plugin.yaml owns Limbic's public version.
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "sqlite-vec>=0.1.3,<0.2",
+    "onnxruntime>=1.20.1,<2",
+    "numpy>=1.26.4,<3",
+    "tokenizers>=0.20.3,<0.24",
+    "pyyaml>=6.0.1,<7",
+    "spacy>=3.8.1,<4",
+]
+
+[tool.uv]
+# Hermes loads the flat plugin tree; uv must install its dependencies, not build it.
+package = false
