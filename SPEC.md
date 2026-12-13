@@ -1162,12 +1162,8 @@ version: 0.9.13
 description: "Self-organising memory system. Opaque, adaptive, self-contained. Modelled on the biological limbic system."
 author: "D Yiapanis"
 kind: exclusive
-pip_dependencies:
-  - sqlite-vec
-  - onnxruntime
-  - tokenizers
-  - pyyaml
-  - spacy
+# Python dependencies live in pyproject.toml (PEP 621) — the sole dependency
+# authority.
 ```
 
 Registration is via the memory-provider contract: `register(ctx)` calls `ctx.register_memory_provider(provider)`. The host MemoryManager dispatches the lifecycle methods (`on_pre_llm_call`, `on_post_tool_call`, `on_session_start`, `on_session_end`, `on_pre_compress`, `on_memory_write`) and serves the tools (`remember`, `recall`) — plugin.yaml declares no hooks or tools of its own.
