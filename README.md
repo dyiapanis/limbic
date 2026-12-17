@@ -2,7 +2,7 @@
 
 <h2 align="center">Limbic</h2>
 
-<p align="center"><strong>Self-organising, adaptive memory for Hermes Agents</strong></p>
+<p align="center"><strong>Local, self-organising, adaptive memory for Hermes Agents.</strong></p>
 
 <p align="center">
   <a href="https://github.com/dyiapanis/limbic/actions/workflows/tests.yml"><img src="https://github.com/dyiapanis/limbic/actions/workflows/tests.yml/badge.svg" alt="tests" valign="middle"></a>&nbsp;
@@ -18,7 +18,7 @@
 
 Limbic is inspired by the brain's limbic system:
 
-- **Hippocampus** (encoding) — `remember()` embeds, checks interference, and stores
+- **Hippocampus** (encoding) — `remember()` embeds, resolves conflicts, and stores
 - **Amygdala** (salience) — trust scoring, self-tunes from use
 - **Thalamus** (retrieval) — `recall()` searches and gates by relevance
 - **Atrophy** — memories superseded, contradicted and unused fade and are progressively forgotten.
