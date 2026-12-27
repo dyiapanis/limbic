@@ -6,16 +6,16 @@
 
 Limbic is a self-organising memory system for AI agents. It learns what matters, forgets what doesn't, and surfaces relevant context automatically. The agent doesn't manage memory — it experiences it.
 
-The system is modelled on the brain's limbic system. Each component maps to a brain region. The agent interacts with two simple tools. The operator backs up one file. Everything inside is self-organising.
+The system is modelled on the brain's limbic system. Each component maps to a brain region. The agent interacts with three simple tools. The operator backs up one file. Everything inside is self-organising.
 
 ### Design Principles
 
 - **Opaque** — the agent and operator don't inspect or manipulate internal state. The system self-organises through experience.
-- **Self-improving** — adaptive parameters discover optimal values through interaction signals, not manual tuning.
-- **Self-contained** — ships with two bundled ONNX models (embedding + NLI). No external services required. No endpoint configuration. Models download from HuggingFace on first use and cache locally.
+- **Self-improving** — selected adaptive parameters discover operational values through interaction signals, not manual tuning.
+- **Self-contained** — ships with two bundled ONNX models (embedding + NLI). No external services required. No endpoint configuration. Models are fetched from HuggingFace when first needed and cached locally.
 - **User-scoped** — user_id filtering enforced at code level on all reads and writes.
 - **Identity-agnostic** — consumes a user_id string and optional user_profile dict from the host. No dependency on any specific identity plugin.
-- **Storage-agnostic** — operates against a storage interface (`LimbicStorage` ABC). SQLite is the storage backend. The brain (hippocampus, amygdala, thalamus) is unchanged across storage implementations.
+- **Storage-agnostic** — the brain operates against a storage interface (`LimbicStorage`). SQLite is the concrete backend.
 - **No LLM beyond the calling agent** — the plugin makes no LLM calls of its own: no extraction on writes, no reasoning on reads; distillation happens in the agent that calls `remember()`. Lifecycle mechanisms are deterministic machinery operating on embeddings and scores, with one graded component: a small local NLI cross-encoder for contradiction detection — similarity-gated call sites, trust-penalty outputs, never an autonomous removal step.
 - **Token-conscious** — every fact in the context block earns its place. Nothing is free-riding. Empty context is valid.
 
@@ -31,7 +31,7 @@ Limbic's design is informed by the following research:
 
 **HEMA (April 2025)** — Dual-memory: compact summary + vector episodic store. Semantic forgetting through age-weighted pruning reduces latency 34%. Informs: temporal decay as pruning mechanism.
 
-**StructMemEval (arxiv 2502.13649)** — Simple flat retrieval outperforms complex memory hierarchies on standard benchmarks. Entity traversal benefits emerge at >1,000 facts. Informs: MVP shipped with flat + entity graph (three-path hybrid: vector + FTS5 + graph traversal). Graph path runs alongside flat retrieval from day one — benefits scale naturally as fact count grows past 1,000.
+**StructMemEval (arxiv 2502.13649)** — Simple flat retrieval outperforms complex memory hierarchies on standard benchmarks. Entity traversal benefits emerge at >1,000 facts. Informs: flat retrieval plus an entity graph (three-path hybrid: vector + FTS5 + graph traversal). Benefits scale as fact count grows past 1,000.
 
 **A-Mem (arxiv 2502.12110)** — Zettelkasten-style linked notes. 85-93% token reduction. Informs: linked-notes architecture if flat retrieval insufficient (backlog).
 
@@ -66,7 +66,7 @@ The authoritative mapping — region → process → code symbol — is `limbic/
 
 #### NLI-aware interference and correction flow
 
-For each similar existing fact, the NLI cross-encoder (MiniLMv2-L6-mnli-xnli, 100+ languages) classifies the relationship between the existing fact's content and the new content. The cross-encoder is noisy on unrelated pairs, so it only fires above similarity 0.70 — below that, similarity-band logic alone decides. One exception: **correction-cued writes** (content matching the correction cues — "actually", "no", "wrong", …) open the NLI gate at 0.60, because value-swap corrections ("her favourite font is X" → "actually, … is Y") measure 0.60–0.70 cosine on this embedder and the correction machinery was otherwise deaf to exactly that class (measured: 0.6606 on the canonical pair; a 0.004 query-side gap decided the order):
+For each similar existing fact, the NLI cross-encoder (MiniLMv2-L6-mnli-xnli, 100+ languages) classifies the relationship between the existing fact's content and the new content. The cross-encoder is noisy on unrelated pairs, so it only fires above similarity 0.70 — below that, similarity-band logic alone decides. One exception: **correction-cued writes** (content matching the correction cues — "actually", "no", "wrong", …) open the NLI gate at 0.60, because value-swap corrections ("her favourite font is X" → "actually, … is Y") measure 0.60–0.70 cosine on this embedder and the correction machinery was otherwise deaf to exactly that class :
 
 | Similarity | NLI label | Action | Penalty |
 |---|---|---|---|
@@ -83,9 +83,9 @@ For each similar existing fact, the NLI cross-encoder (MiniLMv2-L6-mnli-xnli, 10
 
 **Contradictions are never deduplicated** — the correction must be stored so it can mature and replace the stale fact through trust dynamics. This is the reconsolidation trigger: NLI computes prediction error (the existing fact predicted one state, the new fact observes another), which opens the reconsolidation window.
 
-**No fact is exempt from contradiction.** Every fact, however durable, takes the correction penalty when NLI detects a contradiction. There is deliberately no exemption class — the measured outcome that ruled one out is under Amygdala.
+**No fact is exempt from contradiction.** Every fact, however durable, takes the correction penalty when NLI detects a contradiction.
 
-**This runs at write time**, so it works in all session types — not just continuous gateway sessions. This closes the correction propagation gap that existed when correction detection was regex-only and read-time.
+**This runs at write time**, so it works in all session types — not just continuous gateway sessions. Correction detection runs at write time, so it applies in every session type.
 
 **Why NLI, not embeddings or regex:** Embeddings capture topic, not stance — "I eat meat" and "I am vegan" have high cosine similarity because both are about diet. Regex catches explicit negation ("no", "wrong") but misses declarative state-changes ("The old engine is decommissioned", "The browser engine is rewritten now"). NLI (cross-encoder) processes both texts together and captures their interaction — it detects semantic contradiction regardless of linguistic form.
 
@@ -111,7 +111,7 @@ The agent never sees fact IDs, payloads, or internal state. It said "remember th
 
 Nobody configures `retrieval_boost: 0.02`. The system discovers what works.
 
-**No exemption class.** A pinned/exempt mechanism was operated and produced 79% saturation (182 of 231 facts pinned), pin state that survived correction, and regrowth to pre-repair levels within ~30h of being zeroed. An immortal fact class is incompatible with natural retention; the measured outcome is in the paper (Section 4.4.2). There is no mechanism that skips decay or the correction penalty.
+**No exemption class.** An immortal fact class would survive correction and regrow after being zeroed, which is incompatible with natural retention. There is no mechanism that skips decay or the correction penalty.
 
 ### Thalamus — Routing and Gating (Adaptive)
 
@@ -130,7 +130,7 @@ Each path catches what the others miss. Results are fused via Reciprocal Rank Fu
 - **Over-fetch** — search requests `limit * 5` results so the activation gate has a larger pool to filter. Without this, a crowd of recent silent facts can dominate the top-K and starve recall of active facts.
 - **Relevance floor** — facts below a composite score threshold don't inject. The floor adapts: if injected facts lead to corrections or topic changes, the floor rises. If continuation rate is high but context is sparse, the floor lowers.
 - **`facts_per_turn` is a ceiling, not a target.** Some turns produce 3 facts. Some produce 1. Some produce 0.
-- **Surface budget — 800 tokens.** Surfacing is also a capacity question: awareness carries a bounded payload per turn. Results are selected in relevance-rank order — the same order the composite score produces — keeping facts whole while they fit; the first fact that crosses the budget is trimmed to the remainder (marked with an ellipsis) and everything after it stays dark. The budget counts surfaced fact content only, estimated at ~4 chars/token, and is a SPEC operating point (`SURFACE_BUDGET_TOKENS = 800` in `provider.py`), recalibrated per release like the gate floors — never a user knob. A fact the budget keeps dark was not injected: `retrieval_count`/`last_retrieved` only move for facts that actually surface.
+- **Surface budget — 800 tokens.** Surfacing is also a capacity question: awareness carries a bounded payload per turn. Results are selected in relevance-rank order — the same order the composite score produces — keeping facts whole while they fit; the first fact that crosses the budget is trimmed to the remainder (marked with an ellipsis) and everything after it stays dark. The budget counts surfaced fact content only, estimated at ~4 chars/token, and is a fixed internal operating point (`SURFACE_BUDGET_TOKENS = 800` in `provider.py`) — never a user knob. A fact the budget keeps dark was not injected: `retrieval_count`/`last_retrieved` only move for facts that actually surface.
 - **Silent-facts fallback** — if no active facts pass the relevance gate, high-relevance silent facts (activation < 0.5 but embedding score >= floor) are returned as fallback so recall isn't empty when all matching facts are still maturing.
 - What surfaces is the system's best guess at what's relevant, ranked by signals the agent never sees
 - **Echo fallback — the gate stays silent, the archive echoes.** When recall refuses an explicit question (empty pool or nothing above the confidence floor), the raw record beneath the gate may still hold the honest moment. Echo surfaces exactly ONE raw excerpt from Hermes core messages, plainly labelled `no confident memory — but this is in the record:` — a quoted truth, never a distilled one. Scope is inherited, not re-decided: a raw row's session must resolve through the same user manifest that guards the store to the questioner (or a guardian relationship). Sessions that resolve to nobody, and the unattributed agent classes (kanban/subagent/cli/cron), are excluded fail-closed — raw rows carry no write-time attribution, so nothing is ever attributed to the questioner post hoc. Compaction scaffolding is stripped at surface time: summaries of past sessions are candidate material, never excluded. The excerpt passes a credential-shape redaction floor and counts against the surface budget. Reads go through a separate read-only (`mode=ro`) connection that feature-detects the core schema and degrades silently to plain abstention. Echo runs on the explicit recall path only — prefetch never pays for it. Telemetry: `echo_served`.
@@ -239,27 +239,19 @@ Based on Nader et al. (2000) reconsolidation research — reinterpreted through 
 Unlike the virtual forgetting already implemented (temporal decay, interference, reconsolidation), atrophy **physically removes** facts from the database. But it does so organically:
 
 **Mark phase:** During `prefetch()`, after applying temporal decay to every retrieved fact, any fact meeting these criteria is marked:
-- `trust_score < atrophy_threshold` (default 0.05 since the 2026-11-22 recalibration — trust-only; the fact's own residual trust decides)
+- `trust_score < atrophy_threshold` (default 0.05 — trust-only; the fact's own residual trust decides)
 
-The horizon check (`atrophy_horizon_multiplier × decay_half_life_days`) is disabled by default (multiplier = 0). Trust alone determines atrophy — a fact's lifetime through the 30-day decay curve was its original grace period (the 2026-11-22 recalibration added an explicit 7-day review window instead; see below).
+The horizon check (`atrophy_horizon_multiplier × decay_half_life_days`) is disabled by default (multiplier = 0). Trust alone determines atrophy. For never-retrieved facts (orphans), `created_at` is used as the reference timestamp for decay, so orphans also decay through time alone. Marking sets `atrophy_marked_at = now()` on the record.
 
-For never-retrieved facts (orphans), `created_at` is used as the reference timestamp for decay, ensuring orphans still decay through time alone.
-
-Marking sets `atrophy_marked_at = now()` on the record.
-
-**Sweep phase:** During `tick()` (every turn), `_sweep_atrophy()` checks for facts whose `atrophy_marked_at` exceeds `atrophy_grace_days` (default 7 since the 2026-11-22 recalibration — a review window between mark and reap). It deletes them in bounded batches (`max_atrophy_per_turn` = 10).
+**Sweep phase:** During `tick()` (every turn), `_sweep_atrophy()` checks for facts whose `atrophy_marked_at` exceeds `atrophy_grace_days` (default 7 — a review window between mark and reap). It deletes them in bounded batches (`max_atrophy_per_turn` = 10).
 
 A background scan (`_scan_and_sweep_gated_facts()`) also runs every turn, querying the DB directly for facts below the atrophy threshold that haven't surfaced in search results. This catches facts that are too irrelevant to even appear in prefetch candidates.
 
-**Grace is a review window:** the fact's lifetime — from creation, through the 30-day Ebbinghaus decay curve, until trust drops below the atrophy threshold — was the original grace period; the 2026-11-22 recalibration (C4) ships `atrophy_grace_days = 7` so marked facts get a bounded review window before reap, and the in-store reap guard (open contradiction links, `retrieval_count >= 5`, operator exclusions) keeps a blessed fact in the store even when marked. Each sweep re-decides; unmarking resets the grace window.
+**Grace and reap guards:** Marked facts receive a bounded 7-day review window before reap. Each sweep re-decides; unmarking resets the grace window. The in-store reap guard keeps facts with open contradiction links and facts in the configured exclusion list. Retrieval count is not an exemption: a marked, expired fact is reaped even if it was retrieved frequently. Retrieval still feeds maturation and activation.
 
-**All parameters are adaptive:**
-- `atrophy_threshold` — if too many facts are marked, the threshold rises; if the store grows unbounded, it lowers
-- `atrophy_horizon_multiplier` — if facts are removed too aggressively, the multiplier rises
-- `atrophy_grace_days` — if operators report accidental loss, grace extends; if storage pressure is high, it shortens
-- `max_atrophy_per_turn` — if compaction pressure is high, the batch size lowers
+**Adaptive boundary:** The atrophy thresholds, grace period, horizon and batch cap are bounded operating points, not self-tuning parameters. The only adaptive parameters are `relevance_floor`, `decay_half_life_days` and `maturation_t_half`.
 
-**This is not pruning.** Pruning is an explicit operator command (`hermes limbic prune`). Atrophy is a metabolic process — the system forgets memories superseded, contradicted and unused, the same way a brain forgets them: gradually, irreversibly, and without instruction.
+**This is not pruning.** Manual removal is explicit (`hermes limbic forget` for a user, `forget-fact` for one fact). Atrophy is a metabolic process — the system forgets memories superseded, contradicted and unused, gradually, irreversibly, and without instruction.
 
 #### Context Injection — What the Thalamus Produces
 
@@ -313,9 +305,7 @@ forget(fact_id: int) → {"removed": true, "fact_id": N, "content": "..."}
 
 **Recall-confidence gate (abstention):** when the best fact's RELEVANCE — the raw
 cosine similarity, NOT the trust-modulated composite — falls below the adaptive
-`recall_confidence_floor` (default 0.50, recalibrated 2026-10-21 from 0.40 after
-the decoy harness measured a vocabulary-overlap lookalike class at cosine
-0.42–0.44), recall reports `no_confident_match`
+`recall_confidence_floor` (default 0.50), recall reports `no_confident_match`
 instead of surfacing a near-miss — read-side metacognition. The abstention payload
 explains the gate's own decision: `floor` (the in-force value), `path` (which
 retrieval lane produced the near-miss: vector / fts / graph / none), and
@@ -326,17 +316,13 @@ calibration record lives in `eval/calibration.json` (chosen floor, measured
 harness numbers, re-measure triggers); the cumulative abstention rate is
 observable in `stats()["recall"]` — install-wide counters (`"scope":
 "install-wide"`), not per-user — where a sustained rise means the floor, the
-store, or the embedder drifted. Note the operational profile change: recall
-is no longer purely read-only — each call performs 1-2 small fail-soft
-counter UPSERTs (WAL growth negligible; the counters never break recall).
+store, or the embedder drifted. Each recall call performs 1-2 small fail-soft
+counter UPSERTs for the abstention rate (the counters never break recall).
 The same top-relevance guard applies to prefetch: if even the best fact
 can't clear the floor, nothing is injected that turn (per-fact `relevance_floor` filtering is unchanged on top of
 it). The gate is deliberately cosine-gated: composite conflates match confidence
-with fact trust — natural queries about recently-stored (low-trust) facts would
-falsely abstain (measured: 5/10 natural probes abstained via composite vs 0/10 via
-cosine, independent review 2026-10-10). Calibration (live 429-fact store):
-answerable top-cosine 0.63–0.95 vs unanswerable 0.15–0.30 — the floor sits mid-gap.
-The agent should treat an abstention as "memory has nothing on this," not as
+with fact trust, so a natural query about a recently-stored low-trust fact would
+otherwise falsely abstain. The agent should treat an abstention as "memory has nothing on this," not as
 silence to paper over: answer from what you know, don't guess and don't attribute
 anything to memory.
 
@@ -396,19 +382,25 @@ One database file. One parameters file. Back them up. Restore them. Never open t
 
 ```
 forget(user_id: str) → {"removed": N, "status": "complete"}
+forget_fact(fact_id: int, user_id: str | None) → {"removed": true, "fact_id": N, ...}
 export(user_id: str) → {"facts": [...], "fact_count": N}
 seed(user_id: str, content: str) → {"status": "stored"}
 reindex(provider: str, **config) → {"reindexed": N, "status": "complete"}
 gc_entities(apply: bool) → {"junk_entities": N, "orphan_entities": N, "orphan_mentions": N, ...}
 stats(user_id: str | None) → {"total_facts": N, "avg_trust": F, "matured": N, ...}
+status() → {"provider": ..., "embedding": ..., "entity_extraction": ...}
+backup() → {"path": ..., "facts": N, "integrity": "ok"}
 ```
 
 - `forget` — right to be forgotten. Removes all data for that user (bulk; the
   agent-facing `forget` tool is distinct — single fact, owner instruction).
+- `forget_fact` — remove one fact by id (`hermes limbic forget-fact <id> --user <uid>`).
 - `export` — data export / debug window. GDPR-style.
 - `seed` — inject facts without conversation. For migration or operator-initiated context loading.
 - `reindex` — re-embed all facts with the bundled model (optionally at new dims). Creates a new `vec_index`, re-embeds, swaps atomically, drops the old index. The FTS and fact rows are untouched.
-- `stats` — analytical self-evaluation. Per-user or aggregate metrics for performance monitoring.
+- `stats` — analytical self-evaluation. Per-user or aggregate metrics for performance monitoring; reports `stale_embedder`.
+- `status` — provider health and configuration summary.
+- `backup` — timestamped `VACUUM INTO` backup with integrity and fact-count verification.
 - `gc_entities` — entity-graph hygiene (`hermes limbic entities [--gc] [--apply]`).
   Sweeps the junk classes that predate the extraction filter (number/price
   tokens, number-words, function words) plus orphaned mention/entity rows;
@@ -426,26 +418,25 @@ storage:
 # Embedding — bundled ONNX (Arctic Embed 2.0 L, in-process, no external services)
 embedding:
   provider: local
-  model: Snowflake/snowflake-arctic-embed-l-v2.0
   dims: 1024
 
-# NLI — contradiction detection (bundled ONNX, in-process)
-nli:
-  model: MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli
+# NLI contradiction detection uses the bundled ONNX model whose identity is
+# fixed in code; it has no model or endpoint key.
 
 # Entity extraction — language models per language
-# canonical: languages (legacy: nlp.languages still honoured on read)
 languages: [en]
 entity_junk_words: []        # extra tokens the entity filter rejects (extends the defaults)
 
 # Environmental conditions — system adapts within these bounds
-facts_per_turn: 20           # like pot size — ceiling on facts in awareness per turn (legacy: context_budget)
+facts_per_turn: 20           # ceiling on facts in awareness per turn
 fragment_gate_chars: 60      # conversational fragments are not durable facts
 fragment_gate_words: 3
 fragment_gate_flat_chars: 40 # sub-threshold utterances — durable markers escape
+reap_guard_excludes: []      # fact ids the atrophy sweep never reaps
 
-# Adaptive parameters (decay half-life, relevance floor) live in
-# limbic_params.json — managed by the trust engine, not static knobs.
+# Adaptive parameters (relevance_floor, decay_half_life_days,
+# maturation_t_half) live in limbic_params.json — managed by the trust
+# engine, not static knobs.
 ```
 
 If recall is poor, you change the environment:
@@ -453,64 +444,48 @@ If recall is poor, you change the environment:
 - Facts fading too fast? The decay half-life is adaptive — feed the system steady retrieval traffic on the facts that matter
 - System not learning? Feed it more experiences (more water)
 
-**1.0.0 adds no keys to `limbic.yaml`.** Write provenance, injection telemetry,
-the 4-turn suppression window and the learned gate are fixed constants
-(thresholds in the v1.0.0 guardrails stanza below); rollback is the prior
-plugin/tag.
+Write provenance, injection telemetry, the 4-turn suppression window and
+the learned gate add no keys to `limbic.yaml`; their thresholds are fixed
+module constants described below.
 
-### Shipped guardrails — 2026-11-22 fleet-memory sprint (acceptance stanza)
+### Guardrails and operating points
 
-The sprint's reviewed per-card set — C1 quality instrument, C2 correction dock,
-C3 store heal, C4 atrophy recalibration, C5 atomic soft-split (sibling-exempt
-NLI write path), C6 anti-fact fragment gate, C7 entity hygiene, C8 user-scope
-guard, C9 recall re-measure — ships the operating behavior below. Each line
-pairs the mechanism with its review-accepted state; this stanza is the
-deploy-acceptance record for the sprint composition (`455e631..dev`).
+The correction, atrophy, entity, provenance, telemetry and gate mechanisms
+below run with fixed internal thresholds and no memory-tuning keys. Schema
+additions are additive.
 
-- **Split containers are ordinary facts (C5).** Split parent rows decay and
+- **Split containers are ordinary facts.** Split parent rows decay and
   fade like any other fact — the stored children carry the content, and
-  `stats`/`export` still count the parent row once for that user (by design;
-  the `split_parent_id` / `split_role='parent'` columns identify containers
-  — `parent_fact_id` in tool output is the same field in API form).
-
-- **User-scope boundary guard (C8).** Room-shaped user_ids — Matrix `!` room
-  ids and long opaque alphanumeric platform ids (`room_shaped_user_id()`) —
-  can never own a fact: rejected at every write path (`remember`, `store`,
+  `stats`/`export` still count the parent row once for that user. The
+  `split_parent_id` / `split_role='parent'` columns identify containers;
+  `parent_fact_id` in tool output is the same field in API form.
+- **User-scope boundary guard.** Room-shaped user_ids — Matrix `!` room ids
+  and long opaque alphanumeric platform ids (`room_shaped_user_id()`) — can
+  never own a fact: rejected at every write path (`remember`, `store`,
   `store_split`) with `status: rejected_room_scoped`. A manifest-resolved
-  canonical principal skips the shape check (a single-word 19+ char
-  username is a person, not a room).
-- **Bounded correction dock (C2).** `correction_floor: 0.30` (adaptive param,
-  range 0.10–0.50) clamps a detected correction at three docks — the write path
-  (`min(old_trust, floor)`: the dock bounds damage at the floor and never
-  raises the docked fact), the read-path regex dock, and the tick re-dock —
-  with the floor sitting above `relevance_floor` 0.25 so a corrigendum still
-  surfaces.
-- **Atrophy recalibration (C4).** Operating point `atrophy_threshold: 0.05`,
-  `atrophy_grace_days: 7` (review window between mark and reap; each sweep
-  re-decides, unmarking resets grace), batch cap 10/turn unchanged, and an
-  in-store reap guard: open contradiction links, `retrieval_count >= 5`, and
-  operator exclusions (`reap_guard_excludes`) are never reaped even when
-  marked.
-- **Entity hygiene (C7).** Junk classes filtered at extraction — never stored
+  canonical principal skips the shape check.
+- **Bounded correction dock.** `correction_floor: 0.30` (range 0.10–0.50)
+  clamps a detected correction at three docks — the write path
+  (`min(old_trust, floor)`), the read-path regex dock, and the tick re-dock —
+  with the floor above `relevance_floor` 0.25 so a corrigendum still surfaces.
+- **Atrophy operating point.** `atrophy_threshold: 0.05`, `atrophy_grace_days: 7`
+  (review window between mark and reap; each sweep re-decides, unmarking
+  resets grace), batch cap 10/turn, and an in-store reap guard: open
+  contradiction links and operator exclusions (`reap_guard_excludes`) are
+  never reaped. Retrieval count is not a reap exemption.
+- **Entity hygiene.** Junk classes filtered at extraction — never stored
   (single-char tokens, pure number/price tokens, number-word/function-word
   tokens, CARDINAL/ORDINAL/MONEY/PERCENT/QUANTITY NE labels; extensible via
   `entity_junk_words`) — plus the `gc_entities` operator verb
-  (`hermes limbic entities [--gc] [--apply]`, read-only report by default)
-  with independently SQL-re-measured counts in `tests/test_entities_gc.py`.
-- **Recall confidence floor 0.50 holds (C6/C9).** Re-measured on the
-  post-split composition (recall_eval: raw recall@5 0.8222, hit@1 0.80, gated
-  0.7368, 15/30 abstain, deterministic ×2; decoy_eval: 12/12 abstain, 0/12
-  false-surface). The floor-blind margin probe (`eval/gap_band_probe.py`)
-  records the empty margin at 0.333–0.4595: the widest absent-topic lookalike
-  still clears 0.50 by 0.0405 — the floor sits mid-gap; "better silent than
-  false" stands.
+  (`hermes limbic entities [--gc] [--apply]`, read-only report by default).
+- **Recall confidence floor 0.50.** Recall abstains when the best raw cosine
+  relevance falls below the floor, rather than surfacing a near-miss.
 
-### Shipped guardrails — v1.0.0 (provenance, injection telemetry, suppression, learned gate)
+### Provenance, telemetry, suppression and learned gate
 
-1.0.0 adds four mechanisms and **zero config keys**: `limbic.yaml` is unchanged
-and every threshold below is a fixed module constant. Rollback is the prior
-plugin/tag; schema changes are additive. Learning is automatic — no activation
-step and no shipped model. Query composition (W3) is deferred.
+These mechanisms run by default and add zero config keys; every threshold
+below is a fixed module constant. Learning is automatic — no activation step
+and no shipped model.
 
 - **Write provenance (`facts.origin`).** Which write path created the row:
   `tool` (agent `remember`), `archive` (reconsolidation write-back), `mirror`
@@ -552,8 +527,7 @@ step and no shipped model. Query composition (W3) is deferred.
   No shipped model, no inference-time LLM.
   - **Lifecycle** — 24 h-gated maintenance, run before any abstain return:
     `floors` → `shadow` → `learned` → 30-day recalibration. A fresh profile on
-    `floors` with no model is byte-identical to pre-1.0 behaviour and its
-    `gate_state` is absent or `floors`.
+    `floors` with no model has its `gate_state` absent or `floors`.
   - **Floors → shadow** — ≥300 labelled rows since `gate_epoch`, ≥30 per class;
     chronological 70/30 split; holdout AUC ≥ 0.55 and Brier < class-prior
     Brier. Label is `continuation` (1) vs `correction`/`unused` (0). A failed
@@ -582,11 +556,11 @@ step and no shipped model. Query composition (W3) is deferred.
 
 | Layer | Interface | Default | Alternatives |
 |---|---|---|---|
-| **Identity** | `user_id: str` + `user_profile: dict` | User manifest (users.yaml) | LDAP, OAuth, anything |
-| **Storage** | `LimbicStorage` class | SQLite embedded (one file, WAL mode) | Interface exists for future backends |
-| **Embedding** | `embed(content) → vector` | Bundled ONNX (Arctic Embed 2.0 L, in-process) | Interface exists for future backends |
+| **Identity** | `user_id: str` + `user_profile: dict` | Inline `users:` block in `limbic.yaml` (standalone `users.yaml` also accepted) | LDAP, OAuth, anything |
+| **Storage** | `LimbicStorage` class | SQLite embedded (one file, WAL mode) | SQLite is the only shipped backend |
+| **Embedding** | `embed(content) → vector` | Bundled ONNX (Arctic Embed 2.0 L, in-process) | One bundled implementation |
 
-Each layer is independently swappable. The brain operates against interfaces, not implementations.
+The brain operates against interfaces, not implementations; the shipped implementations are SQLite, bundled ONNX, and host-supplied user identity.
 
 ### Storage interface
 
@@ -614,14 +588,14 @@ class LimbicEmbedder:
     def dims(self) -> int
 ```
 
-Two implementations:
+One implementation:
 - `OnnxEmbedder` — bundled Arctic Embed 2.0 L (ONNX, in-process, zero external services). Caches by content hash. No endpoint option.
 
 ---
 
 ## Bundled Models
 
-The system ships with two ONNX models, both running in-process on CPU via onnxruntime. No external services. No endpoint configuration. Models download from HuggingFace on first use and cache locally.
+The system ships with two ONNX models, both running in-process on CPU via onnxruntime. No external services. No endpoint configuration. Models are fetched from HuggingFace when first needed and cached locally; `hermes limbic setup` pre-fetches both with progress.
 
 ### Embedding Model — Arctic Embed 2.0 L
 
@@ -631,7 +605,7 @@ The system ships with two ONNX models, both running in-process on CPU via onnxru
 - ~570 MB model cache (int8-quantized ONNX, single self-contained file: model_int8.onnx)
 - Cache hygiene: at every model load (each process start), files in the cache directory that
   are not in the pin manifest are deleted — stale orphans left by a previous model or
-  quantization (e.g. a fp32 `model.onnx` + `model.onnx_data` pair from a 0.5.x install, ~2.1GB)
+  quantization (e.g. an fp32 `model.onnx` + `model.onnx_data` pair from an earlier unquantized install, ~2.1GB)
   are reclaimed on the first start after upgrade; the database and Limbic state are never touched
 - Apache-2.0 license
 - ~10-15ms inference on CPU (ONNX runtime)
@@ -649,7 +623,7 @@ The system ships with two ONNX models, both running in-process on CPU via onnxru
 - Pre-built ONNX export available on HuggingFace — no conversion needed
 
 **Switching embedding models:**
-- Requires reindex: `python3 reindex.py --agent <name>` or `python3 reindex.py --all`
+- Requires reindex: `hermes limbic reindex` (active profile) or `python3 reindex.py --all`
 - Reindex drops the old vec_index, re-embeds all facts through the new model, creates a new vec_index atomically
 - One command, automated, documented
 
@@ -658,7 +632,7 @@ The system ships with two ONNX models, both running in-process on CPU via onnxru
 **Model:** `MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli`
 - 3-class output: entailment, neutral, contradiction
 - 100+ languages (including Greek, English, French, Chinese, Arabic)
-- ~430 MB model cache (ONNX), downloaded on first contradiction-check — not at install or startup
+- ~430 MB model cache (ONNX), fetched on the first contradiction check — not at install or startup
   (the provider holds only a lightweight classifier shell until a write with similarity > 0.70
   triggers the first classification; the same non-pinned-file GC policy as the embedder applies)
 - MIT license
@@ -697,7 +671,7 @@ The system ships with two ONNX models, both running in-process on CPU via onnxru
 ## User Scoping (Internal)
 
 - user_id resolved from session context by the host identity system
-- Identity resolution chain: user manifest (inline `users:` block in limbic.yaml — primary; legacy `users.yaml` file layer honoured — canonical name, scope, guardian_of) → Matrix homeserver suffix stripping → raw user_id
+- Identity resolution chain: user manifest (inline `users:` block in limbic.yaml, with `users.yaml` as file fallback — canonical name, scope, guardian_of) → Matrix homeserver suffix stripping → raw user_id
 - All writes tagged with current user_id automatically (database field)
 - All reads filtered by current user_id automatically (WHERE clause)
 - Guardian case: searches use `user_id_any: [user_id] + list(guardian_of)` so a guardian sees both their own and their dependents' facts
@@ -721,7 +695,7 @@ The identity system provides the genetic baseline. The system grows from there t
 Backup paths, in order of preference:
 - **Host backup pipeline** — `backup_paths()` hands the database path to Hermes backup; the store's `backup()` uses `VACUUM INTO`, consistent while the gateway is writing.
 - **Per-user selective backup** — `hermes limbic export --user <uid>` (JSON, offline-safe).
-- **Cold copy** — `cp limbic.db limb_params.json` only while the gateway for that profile is stopped. Raw-copying a live WAL database yields a torn image.
+- **Cold copy** — `cp limbic.db limbic_params.json` only while the gateway for that profile is stopped. Raw-copying a live WAL database yields a torn image.
 
 Restore: copy the two files back with the gateway stopped. No rebuild needed — one database file plus one parameters file contains all vectors, content, metadata, and adaptive parameters.
 
@@ -821,7 +795,7 @@ CREATE TABLE IF NOT EXISTS contradictions (
 );
 ```
 
-Entity extraction runs on every `remember()` call via spaCy NER. Language pipelines are config-driven (`languages`, default English; legacy `nlp.languages` still honoured). The English pipeline (`en_core_web_sm`) ships vendored inside the plugin at `models/en_core_web_sm/` and is loaded straight from that directory — no install step, no download, works offline on a fresh install. Other languages are not bundled: `hermes limbic languages --set <langs>` installs them into the dependency environment, and `status` reports `entity_extraction` with the pipelines actually loaded when a configured language's model is absent. A custom EntityRuler adds deterministic patterns for known entities (user names, project names, products) that statistical NER misses. Graph traversal in `search_graph()` finds all fact_ids linked to query-extracted entities, merged into the retrieval candidate pool alongside vector and FTS5 results.
+Entity extraction runs on every `remember()` call via spaCy NER. Language pipelines are config-driven (`languages`, default English). The English pipeline (`en_core_web_sm`) ships vendored inside the plugin at `models/en_core_web_sm/` and is loaded straight from that directory — no install step, no download, works offline on a fresh install. Other languages are not bundled: `hermes limbic languages --set <langs>` installs them into the dependency environment, and `status` reports `entity_extraction` with the pipelines actually loaded when a configured language's model is absent. A custom EntityRuler adds deterministic patterns for known entities (user names, project names, products) that statistical NER misses. Graph traversal in `search_graph()` finds all fact_ids linked to query-extracted entities, merged into the retrieval candidate pool alongside vector and FTS5 results.
 
 Adaptive parameters stored as a local JSON file alongside the database (`limbic_params.json`):
 
@@ -834,17 +808,20 @@ Adaptive parameters stored as a local JSON file alongside the database (`limbic_
     "decay_half_life_days": {"value": 30,   "min": 7,    "max": 90},
     "retrieval_boost":      {"value": 0.02, "min": 0.005, "max": 0.05},
     "continuation_boost":   {"value": 0.03, "min": 0.01, "max": 0.08},
-    "correction_penalty":   {"value": 0.15, "min": 0.01, "max": 0.20},
-    "maturation_t_half":    {"value": 168,  "min": 24,    "max": 336},  # hours
-    "maturation_k":         {"value": 48,   "min": 12,    "max": 96},
-    "relevance_floor":      {"value": 0.25, "min": 0.15, "max": 0.60},
+    "correction_floor":    {"value": 0.30, "min": 0.10, "max": 0.50},
+    "correction_penalty":  {"value": 0.15, "min": 0.01, "max": 0.20},
+    "maturation_t_half":   {"value": 168,  "min": 24,    "max": 336},  # hours
+    "maturation_k":        {"value": 48,   "min": 12,    "max": 96},
+    "relevance_floor":     {"value": 0.25, "min": 0.15, "max": 0.60},
+    "recall_confidence_floor": {"value": 0.50, "min": 0.30, "max": 0.60},
     "interference_penalty": {"value": 0.20, "min": 0.02, "max": 0.25},
-    "surprise_boost":       {"value": 0.10, "min": 0.02, "max": 0.20},
-    "surprise_percentile":  {"value": 0.90, "min": 0.80, "max": 0.99},
+    "interference_floor":  {"value": 0.25, "min": 0.10, "max": 0.50},
+    "surprise_boost":      {"value": 0.10, "min": 0.02, "max": 0.20},
+    "surprise_percentile": {"value": 0.90, "min": 0.80, "max": 0.99},
     # Atrophy (gradual organic removal)
-    "atrophy_threshold":           {"value": 0.01, "min": 0.001, "max": 0.20},
+    "atrophy_threshold":           {"value": 0.05, "min": 0.001, "max": 0.20},
     "atrophy_horizon_multiplier":  {"value": 0,    "min": 0,    "max": 10},   # 0 = no horizon check, trust-only
-    "atrophy_grace_days":          {"value": 0,    "min": 0,    "max": 30},   # 0 = no separate grace period; the decay curve is the grace
+    "atrophy_grace_days":          {"value": 7,    "min": 0,    "max": 30},   # review window between mark and reap
     "max_atrophy_per_turn":        {"value": 10,   "min": 1,    "max": 20},
 }
 ```
@@ -879,11 +856,11 @@ clamp to bounds
 
 **Adapted parameters (3):** relevance_floor, decay_half_life_days, maturation_t_half (moves ±12h toward the observed average maturity time, driven by `record_maturity()` on each maturation event).
 
-**Non-adapted parameters:** pin_threshold (does not exist — no pinning), embedding_weight (the composite is multiplicative, so embedding is a mandatory factor rather than a weight — the parameter is fixed at 1.0 and not read).
+**Non-adapted parameters:** `embedding_weight` (the composite is multiplicative, so embedding is a mandatory factor rather than a weight — fixed at 1.0 and not read).
 
 #### High-trust facts
 
-There is no exemption class for high-trust facts. A pinned/exempt mechanism produced 79% saturation (182 of 231 facts) with pin state surviving correction and regrowing within ~30h of being zeroed — an immortal class is incompatible with natural retention. High-trust, frequently-retrieved facts surface more often through the composite score and fade like anything else when they stop being used. The measured outcome is in the paper (Section 4.4.2).
+There is no exemption class for high-trust facts. A pinned class would let facts survive correction and regrow after being zeroed, which is incompatible with natural retention. High-trust, frequently-retrieved facts surface more often through the composite score and fade like anything else when they stop being used.
 
 ### 3. Hippocampus — Write Path (Encoding + Interference + Surprise)
 
@@ -952,7 +929,7 @@ A fact rescued from the archive — an excerpt the echo fallback showed the agen
 - **Redaction at the boundary**: secret-shaped strings are redacted when the archive fact is written, exactly as they are when an echo excerpt is served.
 - **Reduced initial trust**: archive facts start at reduced trust and never take the Bayesian surprise boost — a re-asked wrong answer cannot arrive pre-believed. They mature, atrophy, and get corrected identically to agent-written facts.
 
-Provenance is stored on the fact (`source`: `agent` or `archive`); it is not a configuration option.
+Provenance is stored on the fact in `facts.origin` (`archive` on this lane, `tool` otherwise); it is not a configuration option.
 
 ### 4. Thalamus — Routing and Gating (Prefetch Pipeline)
 
@@ -1014,12 +991,11 @@ STEP 3: Score, gate, and prime
     activation = sigmoid(hours_since_created, retrieval_count, t_half, k)
 
     if activation < 0.5:
-      # Confidence rescue (0.6.1): a just-stored fact with activation < 0.5 but
-      # cosine >= recall_confidence_floor IS the correct answer for this query —
-      # it surfaces as active immediately. Without the rescue, stale matured
-      # facts with mediocre cosines keep the active gate non-empty, and the true
-      # best match starves in the silent pool (measured live: the best fact,
-      # cosine 0.534, sat silent behind 0.28-0.32 junk).
+      # Confidence rescue: a just-stored fact with activation < 0.5 but
+      # cosine >= recall_confidence_floor is the correct answer for this query
+      # and surfaces as active immediately. Without the rescue, stale matured
+      # facts with mediocre cosines can keep the active gate non-empty while
+      # the true best match starves in the silent pool.
       if emb_score >= recall_confidence_floor:
           pass  # surface as active; composite computed below
       else:
@@ -1042,13 +1018,12 @@ STEP 3: Score, gate, and prime
 STEP 4: Gating — relevance floor + top-confidence guard
   gated = [f for f in scored if f.composite >= relevance_floor]
 
-  # Top-confidence guard (0.6.1): if even the best fact's RELEVANCE (raw cosine,
-  # not composite) is below recall_confidence_floor, the query is a near-miss —
+  # Top-confidence guard: if even the best fact's RELEVANCE (raw cosine, not
+  # composite) is below recall_confidence_floor, the query is a near-miss —
   # inject nothing rather than bias the turn with tangential facts. Gated on
   # cosine, not composite: composite multiplies cosine by a trust damping factor
-  # (up to -20%), conflating "how relevant was the match" with "how much do we
-  # trust that fact" — natural queries about low-trust (new) facts would falsely
-  # abstain (measured: 5/10 natural probes abstained via composite, 0/10 via cosine).
+  # (up to -20%), conflating relevance with trust, so natural queries about
+  # low-trust (new) facts would falsely abstain.
   top_relevance = max(f.relevance for f in scored) if scored else 0.0
   if top_relevance < recall_confidence_floor:
       return ""   # no injection this turn; per-fact relevance_floor still applies above
@@ -1060,7 +1035,7 @@ STEP 4: Gating — relevance floor + top-confidence guard
   gated.sort(key=composite, reverse=True)
   injected = gated[:facts_per_turn]
 
-STEP 4a: Suppression, budget, learned gate, telemetry (1.0.0)
+STEP 4a: Suppression, budget, learned gate, telemetry
   # Drop facts surfaced in the last SUPPRESSION_TURNS=4 prefetches of this session
   # BEFORE the budget, so the next-ranked fact fills the freed slot.
   injected = apply_surface_budget(injected)   # rank-ordered token cap, SURFACE_BUDGET_TOKENS = 800
@@ -1114,7 +1089,7 @@ Where:
 
 | Component | Time |
 |---|---|
-| Embedding generation (bundled ONNX model, CPU) | ~17-19ms steady-state (measured 2026-10-10, production store); one-time ~1s ONNX session load paid at first load — moved off the dispatch path via a warm-up thread at initialization (daemon, fire-and-forget); `_init_lock` double-checked locking makes concurrent warm-up + first-embed safe (regression-tested, 3-thread) |
+| Embedding generation (bundled ONNX model, CPU) | ~17-19ms steady-state; one-time ~1s ONNX session load paid at initialization via a background warm-up thread |
 | sqlite-vec KNN search (brute-force, linear in fact count) | ~1-2ms at ~1k facts |
 | FTS5 full-text search (BM25) | ~1-2ms |
 | Entity graph traversal (SQL JOIN on mentions) | ~0.5-1ms |
@@ -1124,7 +1099,6 @@ Where:
 | Composite scoring + gating | ~0.5ms |
 | Retrieval metadata update | ~0.5ms |
 | **Total (bundled model, hybrid)** | **~10-17ms** |
-| **Total (endpoint, cached embedding)** | **~6-8ms** |
 
 #### Scale projections
 
@@ -1136,20 +1110,18 @@ Where:
 | 10,000 | ~20ms | ~37-39ms |
 | 100,000 | ~200ms | ~217-219ms |
 
-**KNN search is a linear scan**, so cost grows with fact count; the 5,879-fact measurement (10.2ms, Section 4.1.1) sits where the curve predicts. Embedding generation is constant at ~17-19ms steady-state (int8 Arctic L, measured 2026-10-10 on the production store; earlier ~5-10ms estimates under-measured the 1024-dim model). One-time ~1s ONNX session load is paid at initialization via warm-up thread, not per-turn. An ANN index is future work in sqlite-vec, and would change the shape of this table.
+**KNN search is a linear scan**, so cost grows with fact count. Embedding generation is constant at ~17-19ms steady-state. The one-time ~1s ONNX session load is paid at initialization via the warm-up thread, not per-turn. An ANN index is future work in sqlite-vec and would change the shape of this table.
 
-**End-to-end tool latency (measured 2026-10-22, copy of the live fleet store at
-675 facts, 30 ops per tool, warm caches, bundled int8 embedder):**
+**Warm-cache tool latency (bundled int8 embedder):**
 
 | Tool | p50 | p95 |
 |---|---|---|
 | `remember(content)` | 22ms | 27ms |
 | `recall(query)` | 41ms | 46ms |
 
-NLI correction detection fired 0 times across the 30 disjoint writes — it runs
-only when a new fact lands in the >0.70 similarity interference band, so its
-~2-4ms cost appears only on writes near existing memories. Known-fact queries
-abstained 1/30; empty-store or off-topic queries abstain 100% by design.
+NLI correction detection runs only when a new fact lands in the >0.70
+similarity interference band, so its ~2-4ms cost appears only on writes near
+existing memories.
 
 ### 5. Maturation — Activation Sigmoid (Amygdala)
 
@@ -1231,7 +1203,7 @@ class LimbicMemoryProvider:
 ```
 
 Identity resolution chain:
-1. **User manifest** — inline `users:` block in limbic.yaml (primary; legacy `users.yaml` file honoured) for canonical name, scope, guardian_of, resolved via `manifest.resolve(platform_user_id, platform)`
+1. **User manifest** — inline `users:` block in limbic.yaml (with `users.yaml` as file fallback) for canonical name, scope, guardian_of, resolved via `manifest.resolve(platform_user_id, platform)`
 2. **Matrix fallback** — strip homeserver suffix from `@user:server.tld`, remove trailing digits, lowercase
 3. **Raw fallback** — use platform_user_id as-is, lowercased
 
@@ -1247,20 +1219,21 @@ description: "Self-organising memory system. Opaque, adaptive, self-contained. M
 author: "D Yiapanis"
 kind: exclusive
 pip_dependencies:
-  - sqlite-vec
-  - onnxruntime
-  - tokenizers
-  - pyyaml
-  - spacy
+  - sqlite-vec>=0.1.3,<0.2
+  - onnxruntime>=1.20.1,<2
+  - numpy>=1.26.4,<3
+  - tokenizers>=0.20.3,<0.24
+  - pyyaml>=6.0.1
+  - spacy>=3.8.1,<4
 ```
 
-Registration is via the memory-provider contract: `register(ctx)` calls `ctx.register_memory_provider(provider)`. The host MemoryManager dispatches the lifecycle methods (`on_pre_llm_call`, `on_post_tool_call`, `on_session_start`, `on_session_end`, `on_pre_compress`, `on_memory_write`) and serves the tools (`remember`, `recall`) — plugin.yaml declares no hooks or tools of its own.
+Registration is via the memory-provider contract: `register(ctx)` calls `ctx.register_memory_provider(provider)`. The host MemoryManager dispatches the lifecycle methods (`on_pre_llm_call`, `on_post_tool_call`, `on_session_start`, `on_session_end`, `on_pre_compress`, `on_memory_write`) and serves the tools (`remember`, `recall`, `forget`) — plugin.yaml declares no hooks or tools of its own.
 
 Activation is config-driven (`memory.provider: limbic` in the host profile's `config.yaml`). Three points the host operator must know:
 
 - **`provider: limbic` does not disable the built-in memory store.** The built-in MEMORY.md/USER.md store is gated by its own flags (`memory.memory_enabled`, `memory.user_profile_enabled`), which default to `true`. Set both to `false` — otherwise the built-in store runs alongside Limbic and the agent maintains two competing memory systems.
 - **Limbic mirrors built-in writes as a safety net** (`on_memory_write`): if anything bypasses the disabled flags and writes to the built-in store, the fact is captured in Limbic too — nothing is silently lost during transition.
-- The built-in `memory` tool schema remains in `agent.valid_tool_names` even when disabled; Limbic's `system_prompt_block()` steers the agent to `remember`/`recall` instead.
+- The built-in `memory` tool schema remains in `agent.valid_tool_names` even when disabled; Limbic's `system_prompt_block()` steers the agent to `remember`/`recall`/`forget` instead.
 
 ### 10. Trust Signal Evaluation
 
@@ -1311,4 +1284,4 @@ Metrics: total facts, average trust, matured count, faded count (facts below 0.3
 
 ## Implementation Status
 
-All mechanisms described in this spec are implemented — every declared interface member is overridden, and every adaptive parameter named here is read by the engine. Query composition (W3) is deferred.
+All mechanisms described in this spec are implemented — every declared interface member is overridden, and every adaptive parameter named here is read by the engine.

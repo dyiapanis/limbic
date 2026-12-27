@@ -3,7 +3,7 @@ version: 1.0.0
 description: "Self-organising memory system. Opaque, adaptive, self-contained. Modelled on the biological limbic system."
 author: "D Yiapanis"
 kind: exclusive
-# MemoryProvider-only plugin: tools (remember/recall) and lifecycle hooks are
+# MemoryProvider-only plugin: tools (remember/recall/forget) and lifecycle hooks are
 # dispatched by MemoryManager from the registered provider — nothing here is a
 # direct ctx.register_* call, so the capability lists are intentionally empty.
 provides_tools: []
@@ -22,7 +22,7 @@ notes: |
   Ships with two bundled ONNX models (no external services required):
     - Arctic Embed 2.0 L int8 (embedding, 1024 dims, 74 languages, ~570MB)
     - MiniLMv2-L6-mnli-xnli (NLI contradiction detection, 100+ languages, ~430MB)
-  Models download from HuggingFace on first use and cache locally.
+  Models are fetched from HuggingFace when first needed and cached locally.
   The English NER pipeline (spaCy en_core_web_sm, MIT) ships inside the plugin
   at models/en_core_web_sm/ — entity extraction needs no install step or
   download. Other languages install via `hermes limbic languages --set`.
@@ -43,4 +43,4 @@ notes: |
   Embedder-stamp update mechanism: each store records the identity of the
   embedder that produced its vectors; a plugin update that changes the
   embedder marks the store stale until `hermes limbic reindex` re-embeds it.
-  CLI commands available via `hermes limbic <cmd>` (stats, quality, export, forget, forget-fact, seed, reindex, fts-rebuild, languages, status, entities [with --gc/--apply], entities-backfill).
+  CLI commands available via `hermes limbic <cmd>` (setup, stats, export, forget, forget-fact, seed, reindex, fts-rebuild, backup, languages, status, entities [with --gc/--apply], entities-backfill).

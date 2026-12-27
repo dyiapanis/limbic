@@ -3,40 +3,38 @@
 storage:
   provider: sqlite
 
-# Embedding — Arctic Embed 2.0 L via bundled ONNX (in-process, CPU)
-# No endpoint option. No external server dependency.
-# RAG continues to use the external embeddings server independently.
+# Embedding — Arctic Embed 2.0 L via bundled ONNX (in-process, CPU).
+# The model identity is fixed in code; there is no endpoint option and no
+# external server dependency. RAG continues to use the external embeddings
+# server independently.
 embedding:
   provider: local
-  model: Snowflake/snowflake-arctic-embed-l-v2.0
   dims: 1024
 
-# NLI — contradiction detection (reconsolidation trigger)
-# Bundled ONNX, in-process. Downloads on first use.
-nli:
-  model: MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli
+# NLI contradiction detection also uses a bundled ONNX model whose identity is
+# fixed in code (MiniLMv2-L6-mnli-xnli, in-process). Its weights are fetched
+# from HuggingFace when first needed.
 
 # Entity extraction languages.
-# Default is English only; add languages as needed.
-# NOTE: spaCy models do NOT auto-download — install once per environment:
-#   python -m spacy download en_core_web_sm
-# Until installed, status() reports entity_extraction: disabled; backfill via
-# `hermes limbic entities-backfill` after installing.
-nlp:
-  languages: [en]
+# Default is English only; add languages with
+# `hermes limbic languages --set <comma-separated codes>`.
+# The English pipeline ships with the plugin; the command installs models for
+# any additional languages selected. If no model is available, status reports
+# entity_extraction: disabled and memory continues without entities.
+languages: [en]
 
-context_budget: 20
+# Maximum facts surfaced per turn.
+facts_per_turn: 20
 
-# C4 reap guard: fact ids the atrophy sweep never reaps, even when marked and
-# past grace (chain-collateral facts blessed for retention by review — C2/C3
-# replay). Merge this with the atrophy guards: open
-# contradiction links and retrieval_count >= 5 are always checked in-store.
+# Reap guard: fact ids the atrophy sweep never reaps, even when marked and
+# past grace. Open contradiction links are guarded in-store as well.
 reap_guard_excludes: []
 
-# NOTE: decay half-life and relevance_floor are ADAPTIVE (limbic_params.json,
-# managed by the trust engine). There is no static yaml knob for them.
-# Fragment gate (2026-09-07): remember() rejects content shorter than BOTH
-# thresholds — conversational fragments ("Yes.", "ok", "Proceed") are not
-# durable facts. Dense short facts (3+ words, e.g. "Grace is vegan") pass.
+# NOTE: relevance_floor, decay_half_life_days and maturation_t_half are
+# ADAPTIVE (limbic_params.json, managed by the trust engine). There is no
+# static yaml knob for them.
+# Fragment gate: remember() rejects content shorter than BOTH thresholds —
+# conversational fragments ("Yes.", "ok", "Proceed") are not durable facts.
+# Dense short facts (3+ words, e.g. "Grace is vegan") pass.
 fragment_gate_chars: 60
 fragment_gate_words: 3

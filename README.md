@@ -32,13 +32,13 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 - Atrophies and purges stale memories
 - Attributes memories to a user in multi-user setups
 
-**Since 1.0:**
+**Beyond recall:**
 
 - **Knows where a memory came from** — every stored fact carries `origin` (`tool`, `archive`, `mirror`, `compaction`, `seed`), so a write path can be audited instead of guessed.
 - **Keeps a receipt for every injection** — one row per surfaced fact in `injection_events` (features at surface time, outcome on the next turn; ids and numbers only, 90-day retention), read back with `injection_report()`.
 - **Doesn't repeat itself** — a fact surfaced in this session stays out of the next 4 turns (`SUPPRESSION_TURNS = 4`), so the next-ranked fact takes the slot.
 - **Learns when to stay quiet** — a per-profile silence gate traces its own history and starts skipping low-value injections on its own: floors → shadow → learned → monthly recalibration. No activation step, no shipped model, no LLM.
-- No new `limbic.yaml` keys: every threshold is a fixed constant. Query composition is deferred — see [SPEC.md](./SPEC.md).
+- No memory-tuning knobs: write provenance, injection telemetry, suppression and the silence gate run with fixed internal thresholds — see [SPEC.md](./SPEC.md).
 
 **Research foundations:** [HippoRAG](https://arxiv.org/abs/2405.14831) (NeurIPS 2024), Human-Inspired Memory Architecture (Microsoft 2026), StructMemEval, HEMA — see [SPEC.md](./SPEC.md) for details.
 
@@ -63,7 +63,7 @@ First `remember()` also triggers the same download lazily — `Downloading model
 hermes limbic status        # shows storage, embedding, entity_extraction
 ```
 
-The agent now has `remember(content)` and `recall(query)`. No indexing, no server. `setup` already enables entity extraction (English) — no extra step for single-language use.
+The agent now has three tools: `remember(content)`, `recall(query)`, and `forget(fact_id)`. No indexing, no server. `setup` already enables entity extraction (English) — no extra step for single-language use.
 
 **Notes:**
 
@@ -94,7 +94,7 @@ memory:
 `limbic.yaml` sets environmental bounds; the system adapts within them:
 
 ```yaml
-languages: [en]    # language support, comma-separated
+languages: [en]    # entity-extraction languages (YAML list)
 facts_per_turn: 20 # max facts surfaced per turn
 ```
 
@@ -102,11 +102,11 @@ Multilingual defaults to English (`en`). To add more:
 
 ```bash
 hermes limbic languages              # lists available, marks current with *
-hermes limbic languages --set it     # saves + auto-downloads with progress
+hermes limbic languages --set it     # saves and installs the model
 hermes limbic languages --set en,it  # multiple — lowest common set for multi-user
 ```
 
-When no model is present, `status` shows `entity_extraction: disabled` and memory still works; the next `remember()` prompts `Downloading models…` in chat. A single `languages` config covers all users in the profile.
+When no model is present, `status` shows `entity_extraction: disabled` and memory still works without entity links. Run `hermes limbic languages --set <code>` to install one. A single `languages` config covers all users in the profile.
 
 ### Multi-user mode
 
@@ -154,15 +154,16 @@ Existing deployments may keep a `users.yaml` file instead of the inline block (t
 For the human running Hermes (`hermes limbic ...`):
 
 ```
-hermes limbic forget <user_id>          # right to be forgotten
-hermes limbic forget-fact <fact_id> --user <user_id>   # remove a single wrong fact
-hermes limbic export <user_id>          # data export (lists fact IDs)
-hermes limbic seed <user_id> <content>  # inject facts without conversation
-hermes limbic reindex                   # re-embed all facts with bundled model
-hermes limbic stats [user_id]           # per-user or aggregate metrics
-hermes limbic status [user_id]          # atrophy candidates, storage health
-hermes limbic entities                  # entity-graph counts
-hermes limbic entities --gc             # sweep junk/orphan entities (dry run; add --apply to commit)
+hermes limbic forget --user <user_id> --confirm          # right to be forgotten
+hermes limbic forget-fact <fact_id> --user <user_id>     # remove a single wrong fact
+hermes limbic export --user <user_id>                    # data export (lists fact IDs)
+hermes limbic seed --user <user_id> --content "..."      # inject a fact without conversation
+hermes limbic reindex                                    # re-embed this profile with bundled model
+hermes limbic stats [--user <user_id>]                   # per-user or aggregate metrics
+hermes limbic status                                     # provider health and config summary
+hermes limbic entities                                  # entity-graph counts
+hermes limbic entities --gc                             # sweep junk/orphan entities (dry run; add --apply to commit)
+hermes limbic backup                                    # timestamped VACUUM INTO backup
 ```
 
 ### Deleting or correcting a wrong fact
@@ -172,11 +173,16 @@ When a memory is wrong, the fix depends on why it is wrong. Two paths, by intent
 - **The fact was wrong from the start** (a misheard name, a bad extraction): remove it by ID — `hermes limbic export <user_id>` lists fact IDs, `hermes limbic forget-fact <fact_id> --user <user_id>` deletes it (the ownership check refuses another user's fact). Every deletion, on every path, writes a hash-only tombstone receipt — proof of what was removed, never a copy of the content itself.
 - **The world changed** (a newer value supersedes an old one): just store the correction. Write-time NLI links the pair, the old fact's trust is penalised, and recall prefers the correction whenever both are relevant to the query. The fade is still gradual — trust dynamics and maturation (~a week at the default curve) — but the correction wins from the day it is stored, not after the week.
 
-**When a plugin upgrade changes the bundled embedder, reindexing is required.** Limbic ships its embedding model, and the store records which embedder produced its vectors (the embedder stamp). If an upgrade ships a different bundled model, `status` and `stats` report `stale_embedder: true`, retrieval quality is degraded, and one command realigns the store (run on the host where Hermes is installed — the script imports Hermes core):
+**When a plugin upgrade changes the bundled embedder, reindexing is required.** Limbic ships its embedding model, and the store records which embedder produced its vectors (the embedder stamp). If an upgrade ships a different bundled model, `stats` reports `stale_embedder: true`, retrieval quality is degraded, and one command realigns the active profile:
 
 ```bash
-python3 ~/.hermes/plugins/limbic/reindex.py --agent <profile-name>
-python3 ~/.hermes/plugins/limbic/reindex.py --all          # every profile
+hermes limbic reindex
+```
+
+To reindex every profile on the host, run the bundled script (`--all`; run it where Hermes is installed — it imports Hermes core):
+
+```bash
+python3 ~/.hermes/plugins/limbic/reindex.py --all
 ```
 
 ---

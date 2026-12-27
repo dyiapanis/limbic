@@ -589,7 +589,7 @@ def register_cli(subparser) -> None:
 
 
 def main(argv=None):
-    """Standalone entry: `python3 -m limbic.cli quality …` — same argparse tree
+    """Standalone entry: `python3 -m limbic.cli stats …` — same argparse tree
     the Hermes integration mounts via register_cli(subparser)."""
     parser = argparse.ArgumentParser(prog="limbic", description="Limbic operator CLI")
     register_cli(parser)
