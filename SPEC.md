@@ -429,6 +429,7 @@ entity_junk_words: []        # extra tokens the entity filter rejects (extends t
 
 # Environmental conditions — system adapts within these bounds
 facts_per_turn: 20           # ceiling on facts in awareness per turn
+query_mode: user             # user | user+tail (append last 2 turns, max 600 chars)
 fragment_gate_chars: 60      # conversational fragments are not durable facts
 fragment_gate_words: 3
 fragment_gate_flat_chars: 40 # sub-threshold utterances — durable markers escape
@@ -446,7 +447,9 @@ If recall is poor, you change the environment:
 
 Write provenance, injection telemetry, the 4-turn suppression window and
 the learned gate add no keys to `limbic.yaml`; their thresholds are fixed
-module constants described below.
+module constants described below. `query_mode` is the opt-in query-
+composition key (default `user`; `user+tail` appends the last 2 completed
+turns, each text ≤300 chars and total tail ≤600 chars).
 
 ### Guardrails and operating points
 

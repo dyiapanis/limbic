@@ -26,6 +26,9 @@ languages: [en]
 # Maximum facts surfaced per turn.
 facts_per_turn: 20
 
+# Query composition: user (default) or user+tail (append last 2 turns, max 600 chars).
+query_mode: user
+
 # Reap guard: fact ids the atrophy sweep never reaps, even when marked and
 # past grace. Open contradiction links are guarded in-store as well.
 reap_guard_excludes: []
