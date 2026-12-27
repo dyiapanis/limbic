@@ -680,13 +680,14 @@ class SQLiteStorage(LimbicStorage):
                         "INSERT INTO injection_events("
                         "ts, session_id, fact_id, relevance, trust_at_surface, "
                         "rank, batch_size, gap, recency_hours, retrieval_count, "
-                        "session_turn, query_chars"
-                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "session_turn, query_chars, gate_p, gate_decision"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (e.get("ts"), e.get("session_id"), e.get("fact_id"),
                          e.get("relevance"), e.get("trust_at_surface"),
                          e.get("rank"), e.get("batch_size"), e.get("gap"),
                          e.get("recency_hours"), e.get("retrieval_count"),
-                         e.get("session_turn"), e.get("query_chars")))
+                         e.get("session_turn"), e.get("query_chars"),
+                         e.get("gate_p"), e.get("gate_decision")))
                     ids.append(cur.lastrowid)
             self._write_txn(_txn)
         except Exception:
@@ -737,6 +738,36 @@ class SQLiteStorage(LimbicStorage):
             self._write_txn(_txn)
         except Exception:
             pass
+
+    def set_metas(self, items: dict) -> None:
+        """Write several _limbic_meta keys in one transaction (W5 lifecycle)."""
+        def _txn():
+            for key, value in items.items():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO _limbic_meta(key, value) VALUES (?, ?)",
+                    (key, value))
+        self._write_txn(_txn)
+
+    def injection_labelled_rows(self, cutoff_iso: str, *, inclusive: bool = False,
+                                limit: int = 5000) -> list[dict]:
+        """Latest `limit` labelled events after cutoff, returned oldest-first.
+
+        Bounded SQL (inner LIMIT) so fitting never reads more than 5,000 rows.
+        Fails soft ([] on error)."""
+        op = ">=" if inclusive else ">"
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT * FROM (SELECT id, ts, outcome, relevance, gap, "
+                    "trust_at_surface, recency_hours, retrieval_count, rank, "
+                    "batch_size, session_turn, query_chars "
+                    "FROM injection_events WHERE ts " + op + " ? "
+                    "AND outcome IS NOT NULL "
+                    "ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts ASC, id ASC",
+                    (cutoff_iso, int(limit))).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:
+            return []
 
     def injection_event_stats(self, cutoff_iso: str) -> dict:
         """Raw aggregate over injection_events since cutoff (read side)."""

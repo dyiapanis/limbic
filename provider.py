@@ -20,6 +20,25 @@ from typing import Any, Dict, List, Optional
 from agent.memory_provider import MemoryProvider, RecallStatus
 
 from .embeddings import create_embedder, LimbicEmbedder
+from .gate import (
+    GATE_P_THRESHOLD,
+    GATE_SEED,
+    MIN_CLASS_ROWS,
+    MIN_FIT_ROWS,
+    GateFitError,
+    GateModelError,
+    abstain_stats,
+    brier_score,
+    dump_gate_model,
+    evaluate_model,
+    fit_gate_model,
+    load_gate_model,
+    outcome_rate,
+    passes_fit_gate,
+    promoted,
+    score_matrix,
+    split_70_30,
+)
 from .nli import create_nli_classifier, LimbicNLI
 from .splitting import split_structured
 from .storage import LimbicStorage
@@ -53,10 +72,72 @@ _MAX_FACT_CHARS = 1200
 _REINFORCE_TRUST_BUMP = 0.02
 _REINFORCE_TRUST_CAP = 0.95
 
+# W5 learned silence gate lifecycle. Constants, not config: the gate is
+# always on and self-manages (floors → shadow → learned → recalibration).
+_GATE_MAINTENANCE_INTERVAL_S = 24 * 3600
+_GATE_RETRY_S = 7 * 24 * 3600
+_GATE_SHADOW_MIN_DAYS = 14
+_GATE_SHADOW_MIN_ROWS = 300
+_GATE_RECAL_MIN_ROWS = 600
+_GATE_RECAL_PERIOD_S = 30 * 24 * 3600
+
+
+def _parse_ts(value) -> datetime | None:
+    """Parse a stored ISO timestamp (or datetime) to aware UTC; None if bad."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate (~4 chars/token); matches the eval estimator."""
     return max(1, len(text) // 4) if text else 0
+
+
+def _feature_records(results: list[dict], query: str,
+                     session_turn: int) -> list[dict]:
+    """W2 surface-time feature snapshot rows, one per candidate.
+
+    Also the W5 gate feature vectors: same post-budget list, same 9 values,
+    so stored telemetry and gate scoring can never diverge.
+    """
+    now = datetime.now(timezone.utc)
+    n = len(results)
+    out = []
+    for i, fact in enumerate(results):
+        rel = fact.get("relevance")
+        gap = (float(rel or 0.0) - float(results[i + 1].get("relevance") or 0.0)
+               if i + 1 < n else 0.0)
+        ref = fact.get("last_retrieved") or fact.get("created_at")
+        try:
+            if isinstance(ref, datetime):
+                dt = ref if ref.tzinfo else ref.replace(tzinfo=timezone.utc)
+            else:
+                dt = datetime.fromisoformat(str(ref).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            recency_hours = max(0.0, (now - dt).total_seconds() / 3600.0)
+        except Exception:
+            recency_hours = 0.0
+        out.append({
+            "fact_id": fact.get("fact_id"),
+            "relevance": float(rel) if rel is not None else None,
+            "trust_at_surface": float(fact.get("trust_score", 0.5)),
+            "rank": i,
+            "batch_size": n,
+            "gap": gap,
+            "recency_hours": recency_hours,
+            "retrieval_count": int(fact.get("retrieval_count", 0) or 0),
+            "session_turn": session_turn,
+            "query_chars": len(query or ""),
+        })
+    return out
 
 
 def _apply_surface_budget(results: list[dict]) -> list[dict]:
@@ -1820,9 +1901,270 @@ class LimbicMemoryProvider(MemoryProvider):
             turns[session_id] = turn
         return turn
 
+    # ── W5 learned silence gate (always on, self-managing) ────────────
+
+    def _gate_lifecycle(self, store) -> dict:
+        raw = store.get_meta("gate_lifecycle", "") if store is not None else ""
+        try:
+            life = json.loads(raw) if raw else {}
+        except Exception:
+            life = {}
+        return life if isinstance(life, dict) else {}
+
+    def _gate_read_state(self):
+        """(state, model); a missing/invalid model under shadow/learned falls
+        back to floors with one WARNING and a persisted 7d retry."""
+        store = self._storage
+        if store is None or not hasattr(store, "get_meta"):
+            return "floors", None
+        state = str(store.get_meta("gate_state", "floors") or "floors").strip()
+        if state not in ("floors", "shadow", "learned"):
+            state = "floors"
+        if state not in ("shadow", "learned"):
+            # Absent/floors state with no model is a silent fresh install.
+            return "floors", None
+        raw = store.get_meta("gate_model", "")
+        try:
+            return state, load_gate_model(raw)
+        except GateModelError as e:
+            self._gate_fallback(state, str(e))
+            return "floors", None
+
+    def _gate_fallback(self, state: str, reason: str) -> None:
+        store = self._storage
+        logger.warning(
+            "limbic: learned gate fallback to floors (state=%s): %s; "
+            "clearing model and retrying in 7d", state, reason)
+        if store is None or not hasattr(store, "set_metas"):
+            return
+        now = datetime.now(timezone.utc)
+        life = self._gate_lifecycle(store)
+        life["retry_after"] = (now + timedelta(
+            seconds=_GATE_RETRY_S)).isoformat()
+        life["recalibrating"] = False
+        try:
+            store.set_metas({
+                "gate_model": "",
+                "gate_state": "floors",
+                "gate_lifecycle": json.dumps(life, sort_keys=True),
+            })
+        except Exception as e:
+            logger.warning("limbic: gate fallback persist failed: %s", e)
+
+    def _maybe_gate_maintenance(self) -> None:
+        """W5 24h-gated automatic gate lifecycle.
+
+        Called from prefetch() before the abstain return so abstain-only
+        profiles advance. Exceptions leave persisted state unchanged.
+        """
+        store = self._storage
+        if (store is None or not hasattr(store, "get_meta")
+                or not hasattr(store, "set_metas")):
+            return
+        try:
+            now = datetime.now(timezone.utc)
+            life = self._gate_lifecycle(store)
+            last = _parse_ts(life.get("last_maintenance_ts"))
+            if (last is not None
+                    and (now - last).total_seconds() < _GATE_MAINTENANCE_INTERVAL_S):
+                return
+            state, model = self._gate_read_state()
+            # Re-read: _gate_read_state may have persisted a fallback reset.
+            life = self._gate_lifecycle(store)
+            if state in ("shadow", "learned") and model is None:
+                # _gate_read_state already reset and persisted the fallback.
+                life["last_maintenance_ts"] = now.isoformat()
+                store.set_metas({
+                    "gate_lifecycle": json.dumps(life, sort_keys=True)})
+                return
+            updates = self._gate_maintenance_transition(
+                store, state, model, life, now)
+            if updates:
+                store.set_metas(updates)
+        except Exception as e:
+            logger.warning(
+                "limbic: gate maintenance failed (state unchanged): %s", e)
+
+    def _gate_maintenance_transition(self, store, state: str, model,
+                                     life: dict, now: datetime) -> dict:
+        """Compute the next lifecycle state; caller persists `updates`."""
+        now_s = now.isoformat()
+        updates: dict = {}
+        if not life.get("gate_epoch"):
+            life["gate_epoch"] = now_s  # set once; every count/fit uses ts >
+        epoch = life["gate_epoch"]
+
+        if state == "floors":
+            updates["gate_state"] = "floors"
+            retry = _parse_ts(life.get("retry_after"))
+            if (retry is None or now >= retry) and hasattr(
+                    store, "injection_labelled_rows"):
+                rows = store.injection_labelled_rows(
+                    epoch, inclusive=False, limit=5000)
+                pos = sum(1 for r in rows if r.get("outcome") == "continuation")
+                neg = len(rows) - pos
+                if (len(rows) >= MIN_FIT_ROWS and pos >= MIN_CLASS_ROWS
+                        and neg >= MIN_CLASS_ROWS):
+                    life["last_fit_attempt_ts"] = now_s
+                    train, holdout = split_70_30(rows)
+                    try:
+                        candidate = fit_gate_model(
+                            train, fitted_at=now_s, seed=GATE_SEED)
+                        metrics = evaluate_model(
+                            candidate, holdout, prior=outcome_rate(train))
+                        candidate["holdout_metrics"] = metrics
+                        if passes_fit_gate(metrics):
+                            updates["gate_model"] = dump_gate_model(candidate)
+                            updates["gate_state"] = "shadow"
+                            life["shadow_started_at"] = now_s
+                            life["recalibrating"] = False
+                            life.pop("retry_after", None)
+                        else:
+                            life["retry_after"] = (now + timedelta(
+                                seconds=_GATE_RETRY_S)).isoformat()
+                    except GateFitError as e:
+                        logger.debug("limbic: gate initial fit failed: %s", e)
+                        life["retry_after"] = (now + timedelta(
+                            seconds=_GATE_RETRY_S)).isoformat()
+        elif state == "shadow":
+            recal = bool(life.get("recalibrating"))
+            started = _parse_ts(life.get("shadow_started_at"))
+            if started is None:
+                started = now
+                life["shadow_started_at"] = now_s
+            elapsed_ok = (now - started).total_seconds() >= (
+                _GATE_SHADOW_MIN_DAYS * 86400)
+            need = _GATE_RECAL_MIN_ROWS if recal else _GATE_SHADOW_MIN_ROWS
+            graded = []
+            if elapsed_ok and hasattr(store, "injection_labelled_rows"):
+                graded = store.injection_labelled_rows(
+                    started.isoformat(), inclusive=True, limit=5000)
+            if len(graded) >= need:
+                if recal:
+                    self._gate_recalibrate(
+                        model, graded, now, life, updates)
+                else:
+                    total_ab, cont_ab = abstain_stats(model, graded)
+                    if promoted(total_ab, cont_ab, len(graded)):
+                        life["recalibrating"] = False
+                        life["recal_due_at"] = (now + timedelta(
+                            seconds=_GATE_RECAL_PERIOD_S)).isoformat()
+                        updates["gate_state"] = "learned"
+                    else:
+                        updates["gate_model"] = ""
+                        updates["gate_state"] = "floors"
+                        life["recalibrating"] = False
+                        life["retry_after"] = (now + timedelta(
+                            seconds=_GATE_RETRY_S)).isoformat()
+        elif state == "learned":
+            due = _parse_ts(life.get("recal_due_at"))
+            if due is not None and now >= due:
+                updates["gate_state"] = "shadow"
+                life["shadow_started_at"] = now_s
+                life["recalibrating"] = True
+
+        life["last_maintenance_ts"] = now_s
+        updates["gate_lifecycle"] = json.dumps(life, sort_keys=True)
+        return updates
+
+    def _gate_recalibrate(self, model: dict, graded: list[dict],
+                          now: datetime, life: dict, updates: dict) -> None:
+        """Periodic recalibration on fresh shadow rows: 70% train / 30%
+        holdout; replace only if the candidate beats the incumbent there."""
+        now_s = now.isoformat()
+        train, holdout = split_70_30(graded)
+        candidate = None
+        metrics = None
+        try:
+            candidate = fit_gate_model(train, fitted_at=now_s, seed=GATE_SEED)
+            metrics = evaluate_model(candidate, holdout,
+                                     prior=outcome_rate(train))
+            candidate["holdout_metrics"] = metrics
+        except GateFitError as e:
+            logger.debug("limbic: gate recalibration fit failed: %s", e)
+        accept = False
+        if candidate is not None and passes_fit_gate(metrics):
+            total_ab, cont_ab = abstain_stats(candidate, holdout)
+            if promoted(total_ab, cont_ab, len(holdout)):
+                accept = brier_score(candidate, holdout) < brier_score(
+                    model, holdout)
+        life["recalibrating"] = False
+        if accept:
+            updates["gate_model"] = dump_gate_model(candidate)
+            logger.info("limbic: gate recalibrated on %d fresh rows (brier %.4f)",
+                        len(graded), metrics["brier"])
+        else:
+            logger.info("limbic: gate recalibration rejected; incumbent kept")
+        # Both branches restore the applied gate (incumbent unchanged when
+        # rejected) and push the next recalibration 30d from completion.
+        updates["gate_state"] = "learned"
+        life["recal_due_at"] = (now + timedelta(
+            seconds=_GATE_RECAL_PERIOD_S)).isoformat()
+
+    def _apply_learned_gate(self, results: list[dict], query: str,
+                            session_turn: int) -> tuple[list[dict], list[dict]]:
+        """Apply the gate right after _apply_surface_budget (in place).
+
+        Shadow records p/decision without changing decisions; learned skips
+        candidates with p < 0.5 (subtract-only, safety rail keeps highest-p).
+        Returns the final results and their post-budget feature records.
+        """
+        records = _feature_records(results, query, session_turn)
+        state, model = self._gate_read_state()
+        if not results or state not in ("shadow", "learned") or model is None:
+            return results, records
+        try:
+            return self._gate_apply_state(results, records, state, model)
+        except Exception as e:
+            logger.warning("limbic: learned gate evaluation failed "
+                           "(floors this turn): %s", e)
+            return results, records
+
+    def _gate_apply_state(self, results: list[dict], records: list[dict],
+                          state: str, model: dict):
+        probs = [float(p) for p in score_matrix(model, records)]
+        if state == "shadow":
+            n_inject = 0
+            for rec, p in zip(records, probs):
+                decision = "inject" if p >= GATE_P_THRESHOLD else "abstain"
+                rec["gate_p"] = p
+                rec["gate_decision"] = decision
+                if decision == "inject":
+                    n_inject += 1
+            # Floors inject every candidate in shadow: gate "inject" agrees,
+            # gate "abstain" disagrees (counter suffix = gate decision).
+            self._bump_metric("gate_turns")
+            if n_inject:
+                self._bump_metric("gate_shadow_agree_inject", n_inject)
+            if n_inject < len(probs):
+                self._bump_metric("gate_shadow_disagree_abstain",
+                                  len(probs) - n_inject)
+            return results, records
+
+        keep = [i for i, p in enumerate(probs) if p >= GATE_P_THRESHOLD]
+        if not keep:
+            # Safety rail: never silence a non-empty post-budget list.
+            best = max(range(len(probs)), key=lambda i: (probs[i], -i))
+            keep = [best]
+        skipped = len(results) - len(keep)
+        self._bump_metric("gate_turns")
+        if skipped:
+            self._bump_metric("gate_skipped_candidates", skipped)
+        self._bump_metric("gate_injected", len(keep))
+        kept_records = []
+        for i in keep:
+            rec = dict(records[i])
+            rec["gate_p"] = probs[i]
+            rec["gate_decision"] = ("inject" if probs[i] >= GATE_P_THRESHOLD
+                                    else "abstain")
+            kept_records.append(rec)
+        results[:] = [results[i] for i in keep]
+        return results, kept_records
+
     def _record_injection_events(self, results: list[dict], query: str,
                                  session_id: str, session_turn: int,
-                                 ts: str) -> list[int]:
+                                 ts: str,
+                                 records: list[dict] | None = None) -> list[int]:
         """Snapshot surface-time features into injection_events (W2).
 
         One row per surfaced fact, post-budget and pre bump_retrievals so the
@@ -1833,38 +2175,13 @@ class LimbicMemoryProvider(MemoryProvider):
         insert = getattr(self._storage, "insert_injection_events", None)
         if insert is None:
             return []
-        now = datetime.now(timezone.utc)
-        n = len(results)
+        if records is None or len(records) != len(results):
+            records = _feature_records(results, query, session_turn)
         events = []
-        for i, fact in enumerate(results):
-            rel = fact.get("relevance")
-            gap = (float(rel or 0.0) - float(results[i + 1].get("relevance") or 0.0)
-                   if i + 1 < n else 0.0)
-            ref = fact.get("last_retrieved") or fact.get("created_at")
-            try:
-                if isinstance(ref, datetime):
-                    dt = ref if ref.tzinfo else ref.replace(tzinfo=timezone.utc)
-                else:
-                    dt = datetime.fromisoformat(str(ref).replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                recency_hours = max(0.0, (now - dt).total_seconds() / 3600.0)
-            except Exception:
-                recency_hours = 0.0
-            events.append({
-                "ts": ts,
-                "session_id": session_id,
-                "fact_id": fact.get("fact_id"),
-                "relevance": float(rel) if rel is not None else None,
-                "trust_at_surface": float(fact.get("trust_score", 0.5)),
-                "rank": i,
-                "batch_size": n,
-                "gap": gap,
-                "recency_hours": recency_hours,
-                "retrieval_count": int(fact.get("retrieval_count", 0) or 0),
-                "session_turn": session_turn,
-                "query_chars": len(query or ""),
-            })
+        for rec in records:
+            event = {"ts": ts, "session_id": session_id}
+            event.update(rec)
+            events.append(event)
         try:
             return list(insert(events))
         except Exception:
@@ -1948,6 +2265,9 @@ class LimbicMemoryProvider(MemoryProvider):
         # profiles still prune. Counters let a report know the denominator
         # even on turns where nothing surfaces.
         self._maybe_prune_injection_events()
+        # W5 automatic gate lifecycle: runs before any abstain return so
+        # abstain-only profiles still advance floors/shadow/recalibration.
+        self._maybe_gate_maintenance()
         self._bump_metric("prefetch_turns")
         session_turn = self._next_session_turn(session_id)
 
@@ -2002,6 +2322,11 @@ class LimbicMemoryProvider(MemoryProvider):
         # keeps the composite-order head, but under mixed trust the fact
         # the guard gated on (max relevance) is not necessarily the head.
         results = _apply_surface_budget(results)
+        # W5 learned silence gate: placed immediately after the surface budget
+        # and before suppression index / retrieval bumps / event rows /
+        # _session_buffer / formatting (skipped facts leave no trace).
+        results, feature_records = self._apply_learned_gate(
+            results, query, session_turn)
         if results:
             with self._session_lock:
                 if session_id not in supp and len(supp) >= self._MAX_SESSIONS:
@@ -2029,7 +2354,8 @@ class LimbicMemoryProvider(MemoryProvider):
         # W2 injection-usefulness telemetry: one row per surfaced fact,
         # features snapshotted post-budget and before bump_retrievals.
         event_ids = self._record_injection_events(results, query, session_id,
-                                                  session_turn, now_iso)
+                                                  session_turn, now_iso,
+                                                  records=feature_records)
         if results:
             self._bump_metric("facts_injected", len(results))
 
