@@ -9,9 +9,10 @@ The amygdala modulates through:
   - Correction signal (user said "no", devalue)
   - Temporal decay (hasn't been retrieved, let it fade)
 
-All parameters are adaptive — they drift from defaults toward values
-that produce better recall quality. Nobody configures retrieval_boost.
-The system discovers what works.
+Selected parameters are adaptive — relevance floor, decay half-life and
+maturation halfway point drift from defaults toward values that produce
+better recall quality. Nobody configures retrieval_boost. The system
+discovers what works.
 """
 from __future__ import annotations
 

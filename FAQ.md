@@ -10,7 +10,7 @@ LLM agents forget. Limbic gives an agent local, self-organising long-term memory
 
 ## How does it solve it?
 
-The agent gets two tools (`remember`/`recall`). Writes pass through a trust engine (corrections demote stale claims), write-time NLI contradiction detection, and entity linking. Reads run a hybrid recall engine — vector KNN, keyword (FTS5), and entity-graph traversal. See SPEC.md §Hippocampus/§Thalamus for mechanics.
+The agent gets three tools (`remember`/`recall`/`forget`). Writes pass through a trust engine (corrections demote stale claims), write-time NLI contradiction detection, and entity linking. Reads run a hybrid recall engine — vector KNN, keyword (FTS5), and entity-graph traversal. See SPEC.md §Hippocampus/§Thalamus for mechanics.
 
 ## Does it allow for "dreaming"?
 
@@ -22,7 +22,7 @@ Hermes loads ONE memory provider at a time (`memory.provider`). Limbic replaces 
 
 ## Hardware requirements?
 
-Runs on a minimalist 2-core, non-GPU server: embedding is int8 ONNX on CPU, NLI gate only spins at write time, storage is embedded SQLite. One directory (~700 MB, mostly models, downloaded lazily on first use) + one SQLite DB. CPU-only inference (int8 ONNX) — no GPU required. See SPEC.md §Performance budget / §Scale projections for measured numbers.
+Runs on a minimalist 2-core, non-GPU server: embedding is int8 ONNX on CPU, NLI gate only spins at write time, storage is embedded SQLite. One directory (~1 GB, mostly models, fetched lazily when first needed) + one SQLite DB. CPU-only inference (int8 ONNX) — no GPU required. See SPEC.md §Performance budget / §Scale projections for measured numbers.
 
 ## What are the dependencies for?
 
@@ -42,7 +42,7 @@ No — both models run locally as bundled ONNX (offline, no API). No remote opti
 
 Memory is per Hermes profile. For 2 or more people sharing one group:
 
-- **One profile + `users.yaml`** — Limbic recognises the user and scopes memories (e.g. "Grace likes tacos"). Soft separation: family-doctor model — knows all members, doesn't volunteer others' info normally.
+- **One profile + a `users:` block in `limbic.yaml`** — Limbic recognises the user and scopes memories (e.g. "Grace likes tacos"). Soft separation: family-doctor model — knows all members, doesn't volunteer others' info normally.
 - **Separate profiles** — dedicated agent per user, hard isolation, each agent has its own DB. Use if no leakage is acceptable.
 
 Only bots *mentioned* in a topic saving memories are controlled by wake-words/platform filtering in Hermes, not limbic-side — Limbic stores what the profile's agent is given.
@@ -76,7 +76,7 @@ No `pip install` outside Hermes — plugin manager creates its own venv and inst
 
 ## What happens during `hermes update`?
 
-Plugin code updates via `hermes plugin update`; DB is untouched. If a new version changes the embedder, `status` shows `stale_embedder: true` — run `hermes limbic reindex` once.
+Plugin code updates via `hermes plugin update`; DB is untouched. If a new version changes the embedder, `stats` shows `stale_embedder: true` — run `hermes limbic reindex` once.
 
 ## How is it backed up?
 

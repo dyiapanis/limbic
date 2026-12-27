@@ -9,7 +9,7 @@ Architecture:
   maturation   → engram development (silent → active via sigmoid)
   reconsolidation → organic correction via priming (no content modification)
 
-The agent sees two tools: remember(content) and recall(query).
+The agent sees three tools: remember(content), recall(query), and forget(query|fact_id).
 The operator sees one file: limbic.db.
 Everything inside is self-organising.
 """
@@ -41,7 +41,7 @@ def register(ctx):
     """Called by the memory plugin discovery system.
 
     Per the memory-provider-plugin contract, we only need to register
-    the MemoryProvider instance.  Tool schemas (remember/recall) are
+    the MemoryProvider instance.  Tool schemas (remember/recall/forget) are
     injected automatically by :meth:`MemoryManager.get_all_tool_schemas`,
     and lifecycle hooks (on_pre_compress, on_memory_write, etc.) are
     dispatched by the MemoryManager — no general-plugin hook registration

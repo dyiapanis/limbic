@@ -3235,7 +3235,7 @@ class LimbicMemoryProvider(MemoryProvider):
     # ── Tool dispatch ──────────────────────────────────────────────
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
-        """Called when agent invokes remember or recall."""
+        """Called when the agent invokes remember, recall, or forget."""
         from .tools import handle_tool_call as dispatch
         session_id = kwargs.get("session_id", "")
         return dispatch(self, tool_name, args, session_id=session_id)
@@ -3256,7 +3256,7 @@ class LimbicMemoryProvider(MemoryProvider):
 
         This block replaces the built-in MEMORY_GUIDANCE (which references the
         disabled ``memory`` tool).  It mirrors the same guidance content but
-        points the agent at Limbic's ``remember``/``recall`` tools instead.
+        points the agent at Limbic's ``remember``/``recall``/``forget`` tools instead.
 
         Note: the built-in MEMORY_GUIDANCE is still injected by core
         (``system_prompt.py`` line 228) because ``memory_enabled: false`` does
