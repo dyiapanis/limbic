@@ -118,7 +118,10 @@ def handle_tool_call(provider, tool_name: str, args: dict, session_id: str = "")
                 return json.dumps({"error": "Missing required parameter: content"})
             if len(content) > MAX_CONTENT:
                 return json.dumps({"error": f"content too long (max {MAX_CONTENT} chars)"})
-            result = provider.remember(content, session_id=session_id)
+            kwargs = {"session_id": session_id}
+            if args.get("source") is not None:
+                kwargs["source"] = args["source"]
+            result = provider.remember(content, **kwargs)
             return json.dumps(result)
 
         elif tool_name == "recall":

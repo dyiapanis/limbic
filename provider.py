@@ -42,6 +42,12 @@ _MAX_PER_FACT_TOKENS = SURFACE_BUDGET_TOKENS // 4
 # carries no information — leave it dark instead of surfacing a fragment.
 _MIN_TAIL_TOKENS = 8
 
+# W1 write-path hardening: one stored fact caps at 1,200 chars; duplicate
+# writes reinforce the surviving fact with a bounded bump toward a ceiling.
+_MAX_FACT_CHARS = 1200
+_REINFORCE_TRUST_BUMP = 0.02
+_REINFORCE_TRUST_CAP = 0.95
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate (~4 chars/token); matches the eval estimator."""
@@ -448,6 +454,17 @@ class LimbicMemoryProvider(MemoryProvider):
     # the string: straight, curly, single and double.
     _QUOTE_OPENERS = "\"'\u201c\u201d\u2018\u2019"
 
+    # Hook admission (W1): bare questions/requests are conversational, not
+    # third-person statements. Interrogative/request openers and first/
+    # second-person leads are skipped before the [:3] slice.
+    _QUESTION_OR_REQUEST_RE = re.compile(
+        r"^(?:who|what|when|where|why|how|which|can|could|would|should|do|does|did"
+        r"|is|are|was|were|will|shall|may|might|please|let'?s?|let\s+me)\b",
+        re.IGNORECASE)
+    _FIRST_SECOND_PERSON_RE = re.compile(
+        r"^(?:i|i'?m|i'?ve|i'?d|i'?ll|my|me|we|we'?re|we'?ve|our|us|you|you'?re|your)\b",
+        re.IGNORECASE)
+
     # R3 (audit F4) write-path gate: verbatim non-memory artifacts — task
     # -board card text pasted as a fact, dispatcher notices, document bodies
     # (README/plugin docs) with no memory content. Audit: ~7% of the facts
@@ -531,6 +548,52 @@ class LimbicMemoryProvider(MemoryProvider):
             return True
         return bool(self._REQUEST_INTENT_RE.search(text))
 
+    def _is_third_person_statement(self, text: str) -> bool:
+        """W1 hook admission: a statement, not a bare question or request."""
+        t = (text or "").strip()
+        if not t or t.endswith("?"):
+            return False
+        return not (self._QUESTION_OR_REQUEST_RE.match(t)
+                    or self._FIRST_SECOND_PERSON_RE.match(t))
+
+    def _bump_write(self, key: str, n: int = 1) -> None:
+        """Write-path counter on the existing recall_metrics table (W1)."""
+        bumps = getattr(self._storage, "bump_metric", None)
+        if bumps is None:
+            return
+        try:
+            bumps(key, n)
+        except Exception:
+            pass
+
+    def _write_metrics(self) -> dict:
+        getters = getattr(self._storage, "get_metrics", None)
+        if getters is None:
+            return {}
+        try:
+            return {k: v for k, v in getters().items() if k.startswith("write_")}
+        except Exception:
+            return {}
+
+    def _reinforce_fact(self, fact_id: int | None) -> None:
+        """Dedupe reinforcement: saturating trust bump toward the cap plus a
+        fresh last_retrieved (decay anchor only — not a ranking feature)."""
+        if fact_id is None:
+            return
+        try:
+            fact = self._storage.get(fact_id)
+            if not fact:
+                return
+            trust = float(fact.get("trust_score") or 0.0)
+            new_trust = trust + min(_REINFORCE_TRUST_BUMP,
+                                    max(0.0, _REINFORCE_TRUST_CAP - trust))
+            self._storage.update(fact_id, trust_score=new_trust,
+                                 last_retrieved=_now_iso())
+            self._bump_write("write_reinforced")
+        except Exception as e:
+            logger.debug("limbic: dedupe reinforcement failed for fact %s: %s",
+                         fact_id, e)
+
     def _non_memory_verdict(self, content: str) -> str | None:
         """Reason string when content is a verbatim non-memory artifact.
 
@@ -562,13 +625,17 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def remember(self, content: str, user_id: str | None = None,
                  session_id: str | None = None,
-                 source: str = "agent") -> dict:
+                 source: str = "agent",
+                 origin: str = "tool") -> dict:
         """Store a fact. The hippocampus encodes experience into memory.
 
         source="archive" is the reconsolidation write-back lane:
         the calling agent distills an echo-served excerpt into an atomic fact
         and files it with archive provenance. Plugin stays no-LLM — all
         distillation is the caller's.
+
+        origin records which write path produced the row (tool/archive/
+        mirror/compaction/seed); it is provenance only, never a retrieval knob.
         """
         if not self._initialised:
             return {"error": "Limbic not initialised"}
@@ -576,6 +643,14 @@ class LimbicMemoryProvider(MemoryProvider):
         if source not in ("agent", "archive"):
             return {"status": "rejected_source",
                     "reason": "source must be 'agent' or 'archive'"}
+        if source == "archive":
+            origin = "archive"
+
+        # Echo→write boundary defense: surface scaffolding and credential
+        # shapes in context must never become permanent facts. Redact at the
+        # top so every downstream gate, split and embedding derives from the
+        # redacted text (W1; subsumes the archive-only pass).
+        content = _redact_secrets(_strip_scaffold(content))
 
         uid = user_id or self._get_user_id(session_id or "")
         if uid is None:
@@ -588,13 +663,6 @@ class LimbicMemoryProvider(MemoryProvider):
             logger.info("limbic: rejected archive write-back without pending echo (uid=%s)", uid)
             return {"status": "rejected_archive",
                     "reason": "No echo excerpt was served for this user — nothing to reconsolidate."}
-
-        # Echo→write boundary defense: the archive may show
-        # secrets and session scaffolding in context that must never become
-        # permanent portable facts. Re-apply the surface-boundary redaction
-        # and scaffold strip at admission, regardless of caller diligence.
-        if source == "archive":
-            content = _redact_secrets(_strip_scaffold(content))
 
         manifest_ok = False
         # L3 (plan 2026-10-24): unresolved/garbage ids must not become memory
@@ -640,12 +708,14 @@ class LimbicMemoryProvider(MemoryProvider):
         if room_shaped_user_id(uid) and not manifest_ok:
             logger.warning(
                 "limbic: rejected room-scoped user_id %r — wrong-principal scope", uid)
+            self._bump_write("write_rejected_room")
             return {"status": "rejected_room_scoped",
                     "reason": "user_id names a room/platform id, not a principal"}
 
         # Reject ephemeral date facts — they go stale and cause confusion
         if self._is_ephemeral_date_fact(content):
             logger.info("limbic: rejected ephemeral date fact (fact_id none, len=%d)", len(content))
+            self._bump_write("write_rejected_ephemeral")
             return {"status": "rejected_ephemeral_date", "reason": "Date facts go stale — the system prompt provides the current date."}
 
         # L3 (plan 2026-10-24): host-frame junk gate — the gateway's own
@@ -663,6 +733,7 @@ class LimbicMemoryProvider(MemoryProvider):
                       "[kanban] Task"):
             if frame in content:
                 logger.info("limbic: rejected host-frame text (len=%d)", len(content))
+                self._bump_write("write_rejected_scaffold")
                 return {"status": "rejected_host_frame",
                         "reason": "session framing text is not a fact"}
 
@@ -674,6 +745,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if not_memory is not None:
             logger.info("limbic: rejected non-memory content (len=%d, class=%s)",
                         len(content), not_memory)
+            self._bump_write("write_rejected_non_memory")
             return {"status": "rejected_not_memory", "reason": not_memory}
 
         # Fragment gate (sprint C6 — the plan's 40-char threshold absorbed
@@ -697,6 +769,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if len(stripped) < gate_chars and len(stripped.split()) < gate_words:
             logger.info("limbic: rejected fragment (len=%d, words=%d)",
                         len(stripped), len(stripped.split()))
+            self._bump_write("write_rejected_fragment")
             return {"status": "rejected_fragment",
                     "reason": f"Too short to be a durable fact (<{gate_chars} chars and <{gate_words} words)."}
         # Echo leg fires on the atomic lane only — structured blobs
@@ -705,6 +778,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if self._is_self_echo(stripped) and not self._would_soft_split(stripped):
             logger.info("limbic: rejected fragment (len=%d, class=self_echo)",
                         len(stripped))
+            self._bump_write("write_rejected_fragment")
             return {"status": "rejected_fragment",
                     "reason": "Verbatim self-repeat carries no new fact."}
         if not self._has_durable_marker(stripped):
@@ -712,16 +786,19 @@ class LimbicMemoryProvider(MemoryProvider):
                     and stripped.rstrip('"\'\u201d\u2019 ').endswith("?")):
                 logger.info("limbic: rejected fragment (len=%d, class=verbatim_question)",
                             len(stripped))
+                self._bump_write("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": "Verbatim question is conversational, not a durable fact."}
             if len(stripped) < gate_flat and self._make_principal_re() is not None:
                 logger.info("limbic: rejected fragment (len=%d, words=%d, class=subthreshold)",
                             len(stripped), len(stripped.split()))
+                self._bump_write("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": f"Sub-threshold utterance with no durable marker (<{gate_flat} chars)."}
             if len(stripped) < self._CHAT_SPEECH_MAX and stripped and stripped[0] in self._QUOTE_OPENERS:
                 logger.info("limbic: rejected fragment (len=%d, class=quoted_speech)",
                             len(stripped))
+                self._bump_write("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": "Quoted speech without provenance is conversational, not a durable fact."}
 
@@ -738,10 +815,21 @@ class LimbicMemoryProvider(MemoryProvider):
         # Archive write-backs skip the splitter: the lane is atomic-facts-only
         # — a splittable blob means the caller failed to distill.
         if source == "agent":
-            split_result = self._plan_soft_split(content, uid, manifest_ok=manifest_ok)
+            split_result = self._plan_soft_split(content, uid, manifest_ok=manifest_ok,
+                                                 origin=origin)
             if split_result is not None:
                 return split_result
 
+        # Cap one stored fact at 1,200 chars (W1) — after the split attempt so
+        # structured content can land as legal children; a single blob over
+        # the cap is refused with zero rows.
+        if len(content) > _MAX_FACT_CHARS:
+            logger.info("limbic: rejected oversized fact (len=%d, max=%d)",
+                        len(content), _MAX_FACT_CHARS)
+            self._bump_write("write_rejected_length")
+            return {"status": "rejected_length",
+                    "reason": f"Fact exceeds the {_MAX_FACT_CHARS}-char cap.",
+                    "chars": len(content), "max_chars": _MAX_FACT_CHARS}
 
         # Generate embedding
         embedding = self._embedder.embed(content)
@@ -760,6 +848,8 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
+            self._bump_write("write_dedup")
+            self._reinforce_fact(scan["dedup_fact_id"])
             # Ceiling contradiction (R2): dedup ONLY the write. Owner order
             # 2026-12-06 stripped telemetry — no evidence record ships; the
             # bare flag still rides the return.
@@ -793,7 +883,9 @@ class LimbicMemoryProvider(MemoryProvider):
                 "source": source,
             },
             principal_vouched=manifest_ok,
+            origin=origin,
         )
+        self._bump_write("write_stored")
 
         logger.debug("limbic: stored fact_id=%d user=%s trust=%.2f surprise=%.2f",
                      fact_id, uid, initial_trust, surprise)
@@ -1008,7 +1100,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 "contradicted_ids": contradicted_ids}
 
     def _plan_soft_split(self, content: str, uid: str,
-                         manifest_ok: bool = False) -> dict | None:
+                         manifest_ok: bool = False,
+                         origin: str = "tool") -> dict | None:
         """Atomic soft-split path (sprint C5); None falls through to the
         whole-fact write.
 
@@ -1046,6 +1139,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 # Redundant with a PRE-EXISTING fact (never a sibling, which
                 # is not in the store yet) — dropped the way a whole write
                 # would be; the parent keeps its full text.
+                self._bump_write("write_dedup")
+                self._reinforce_fact(scan["dedup_fact_id"])
                 continue
             children.append({
                 "content": frag,
@@ -1060,8 +1155,19 @@ class LimbicMemoryProvider(MemoryProvider):
             # minting a parent row for nothing.
             return {"status": "deduplicated", "deduplicated_parts": len(frags)}
 
+        # Every child must respect the 1,200-char fact cap (W1) — checked
+        # before store_split so a refusal writes zero parent/child rows.
+        if any(len(ch["content"]) > _MAX_FACT_CHARS for ch in children):
+            logger.info("limbic: rejected oversized split child (max=%d)", _MAX_FACT_CHARS)
+            self._bump_write("write_rejected_length")
+            return {"status": "rejected_length",
+                    "reason": f"Split child exceeds the {_MAX_FACT_CHARS}-char cap.",
+                    "max_chars": _MAX_FACT_CHARS}
+
         stored = self._storage.store_split(content, uid, children,
-                                           principal_vouched=manifest_ok)
+                                           principal_vouched=manifest_ok,
+                                           origin=origin)
+        self._bump_write("write_stored_split")
         logger.debug("limbic: stored split parent=%d children=%d user=%s",
                      stored["parent_fact_id"], len(stored["child_fact_ids"]), uid)
 
@@ -2232,7 +2338,7 @@ class LimbicMemoryProvider(MemoryProvider):
             value = user_profile.get(field)
             if value:
                 content = template.format(value=value)
-                self.remember(content, user_id=user_id)
+                self.remember(content, user_id=user_id, origin="seed")
 
         logger.info("limbic: seeded baseline identity for user=%s (%d facts)", user_id, len(seed_fields))
 
@@ -2367,7 +2473,7 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def seed(self, user_id: str, content: str) -> dict:
         """Operator-initiated seeding without conversation."""
-        return self.remember(content, user_id=user_id)
+        return self.remember(content, user_id=user_id, origin="seed")
 
     def _embedder_stamp_text(self) -> str:
         """Human-readable running-embedder identity for stats."""
@@ -2376,6 +2482,19 @@ class LimbicMemoryProvider(MemoryProvider):
             return f"{EMBEDDING_MODEL_NAME} ({EMBEDDING_DIMS}d)"
         except Exception:
             return "bundled-onnx"
+
+    def write_origins(self) -> dict:
+        """Per-profile write-origin report (W1): facts per origin, the share
+        ever retrieved, and average trust. Rows with NULL origin (written
+        before attribution shipped) report as 'unknown'."""
+        if not self._storage:
+            return {"error": "Not initialised"}
+        stats_fn = getattr(self._storage, "origin_stats", None)
+        origins = stats_fn() if stats_fn is not None else []
+        return {
+            "origins": origins,
+            "total_facts": sum(o["facts"] for o in origins),
+        }
 
     def stats(self, user_id: str | None = None) -> dict:
         """Analytical self-evaluation — query the store for performance metrics.
@@ -2407,6 +2526,8 @@ class LimbicMemoryProvider(MemoryProvider):
                     "faded": faded,
                     "atrophy_marked": atrophy_marked,
                     "atrophy_swept": self._atrophy_swept_count,
+                    "write_metrics": self._write_metrics(),
+                    "write_origins": self.write_origins().get("origins", []),
                     "embedder": self._embedder_stamp_text(),
                     "stale_embedder": self._embedder_stale,
                     "entity_extraction": {
@@ -2428,6 +2549,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 return {
                     "total_facts": total,
                     "users": per_user,
+                    "write_metrics": self._write_metrics(),
+                    "write_origins": self.write_origins().get("origins", []),
                     "embedder": self._embedder_stamp_text(),
                     "stale_embedder": self._embedder_stale,
                     "entity_extraction": {
@@ -2496,26 +2619,41 @@ class LimbicMemoryProvider(MemoryProvider):
         if not uid or uid == "general":
             return ""
 
-        # Extract user and assistant utterances from messages about to be compressed
-        extracted = []
+        # Extract user and assistant utterances from messages about to be compressed.
+        # Candidates stay (role, text) pairs so admission filters run before the
+        # [:3] slice — a skipped candidate never consumes a slot (W1).
+        candidates: list[tuple[str, str]] = []
         for msg in messages:
             role = msg.get("role", "")
             content = msg.get("content", "")
-            if not content or len(content) < 20:
+            if not isinstance(content, str) or not content or len(content) < 20:
                 continue
             if role == "user":
+                stripped = content.strip()
                 # Skip commands, URLs, one-word responses
-                if content.startswith(("/", "http", "!")) or len(content.split()) < 3:
+                if stripped.startswith(("/", "http", "!")) or len(stripped.split()) < 3:
                     continue
-                extracted.append(content)
+                # Admission filters (W1): host scaffold, oversize turns (skip,
+                # never truncate), and bare questions/requests or unmarked chat.
+                if stripped.startswith(("[", "# ", "Continue from the compressed")):
+                    self._bump_write("write_rejected_scaffold")
+                    continue
+                if len(stripped) > 300:
+                    self._bump_write("write_rejected_length")
+                    continue
+                if (not self._has_durable_marker(stripped)
+                        or not self._is_third_person_statement(stripped)):
+                    self._bump_write("write_rejected_non_memory")
+                    continue
+                candidates.append(("user", stripped))
             elif role == "assistant" and msg.get("tool_calls"):
                 # Assistant tool results may contain valuable findings
                 for tc in msg["tool_calls"]:
                     result = tc.get("result", "")
                     if result and len(result) > 50:
-                        extracted.append(result[:500])  # cap length
+                        candidates.append(("assistant", result[:500]))  # cap length
 
-        for item in extracted[:3]:  # limit auto-extraction to 3 per compression
+        for role, item in candidates[:3]:  # limit auto-extraction to 3 per compression
             # Skip if too similar to existing facts (light dedup)
             try:
                 existing = self._storage.search(
@@ -2524,10 +2662,11 @@ class LimbicMemoryProvider(MemoryProvider):
                     limit=1,
                 )
                 if existing and existing[0].get("score", 0) > 0.80:
+                    self._bump_write("write_dedup")
                     continue  # near-duplicate, skip
             except Exception:
                 pass
-            self.remember(item, user_id=uid)
+            self.remember(item, user_id=uid, origin="compaction")
 
         return ""
 
@@ -2551,7 +2690,7 @@ class LimbicMemoryProvider(MemoryProvider):
             uid = metadata.get("user_id", "general") if metadata else "general"
 
         if action in ("add", "replace"):
-            self.remember(content, user_id=uid)
+            self.remember(content, user_id=uid, origin="mirror")
         elif action == "remove":
             # Best-effort delete — was a no-op before 2026-08-29, which is how
             # failed cleanups degraded into "Correction: ..." garbage facts.

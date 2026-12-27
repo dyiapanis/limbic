@@ -469,6 +469,12 @@ class SQLiteStorage(LimbicStorage):
         if "source" not in cols:
             db.execute("ALTER TABLE facts ADD COLUMN source TEXT DEFAULT 'agent'")
 
+        # Write origin: which call path wrote the row (tool / archive / mirror /
+        # compaction / seed). Nullable so pre-attribution rows stay unknown.
+        cols = {r["name"] for r in db.execute("PRAGMA table_info(facts)").fetchall()}
+        if "origin" not in cols:
+            db.execute("ALTER TABLE facts ADD COLUMN origin TEXT")
+
         # FTS5 virtual table for full-text search (external content table)
         db.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -613,10 +619,30 @@ class SQLiteStorage(LimbicStorage):
         except Exception:
             return {}
 
+    def origin_stats(self) -> list[dict]:
+        """Facts per write origin with retrieval share and average trust.
+        NULL origin (pre-attribution rows) reports as 'unknown'."""
+        try:
+            rows = self._db.execute(
+                "SELECT COALESCE(origin, 'unknown') AS origin, COUNT(*) AS facts, "
+                "SUM(CASE WHEN retrieval_count > 0 THEN 1 ELSE 0 END) AS retrieved, "
+                "AVG(trust_score) AS avg_trust "
+                "FROM facts GROUP BY COALESCE(origin, 'unknown') ORDER BY facts DESC"
+            ).fetchall()
+            return [{
+                "origin": r["origin"],
+                "facts": r["facts"],
+                "retrieved_share": round((r["retrieved"] or 0) / r["facts"], 4) if r["facts"] else 0.0,
+                "avg_trust": round(r["avg_trust"] or 0.0, 4),
+            } for r in rows]
+        except Exception:
+            return []
+
     # ── Core CRUD ──────────────────────────────────────────────────
 
     def store(self, content: str, user_id: str, embedding: list[float],
-              metadata: dict, principal_vouched: bool = False) -> int:
+              metadata: dict, principal_vouched: bool = False,
+              origin: str | None = None) -> int:
         if room_shaped_user_id(user_id) and not principal_vouched:
             raise ValueError(
                 f"user-scope boundary: room-shaped user_id {user_id!r} "
@@ -633,6 +659,7 @@ class SQLiteStorage(LimbicStorage):
             metadata.get("created_at", now_iso),
             metadata.get("updated_at", now_iso),
             metadata.get("source", "agent"),
+            origin,
         )
         def _txn():
             # AUTOINCREMENT assigns fact_id; lastrowid links the vec row.
@@ -640,8 +667,8 @@ class SQLiteStorage(LimbicStorage):
                 """INSERT INTO facts (content, user_id, trust_score,
                    retrieval_count, last_retrieved,
                    matured_at, atrophy_marked_at, created_at, updated_at,
-                   source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   source, origin)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params
             )
             fact_id = int(cur.lastrowid or 0)
@@ -658,7 +685,8 @@ class SQLiteStorage(LimbicStorage):
 
     def store_split(self, content: str, user_id: str,
                     children: list[dict],
-                    principal_vouched: bool = False) -> dict:
+                    principal_vouched: bool = False,
+                    origin: str | None = None) -> dict:
         """Atomic soft-split write (sprint C5).
 
         One transaction lands the parent provenance row (content-only, NO
@@ -686,9 +714,9 @@ class SQLiteStorage(LimbicStorage):
                 """INSERT INTO facts (content, user_id, trust_score,
                    retrieval_count, last_retrieved, matured_at,
                    atrophy_marked_at, created_at, updated_at,
-                   split_parent_id, split_role)
-                   VALUES (?, ?, 0.5, 0, NULL, NULL, NULL, ?, ?, NULL, 'parent')""",
-                (content, user_id, now_iso, now_iso),
+                   split_parent_id, split_role, origin)
+                   VALUES (?, ?, 0.5, 0, NULL, NULL, NULL, ?, ?, NULL, 'parent', ?)""",
+                (content, user_id, now_iso, now_iso, origin),
             )
             parent_id = int(cur.lastrowid or 0)
 
@@ -698,10 +726,11 @@ class SQLiteStorage(LimbicStorage):
                     """INSERT INTO facts (content, user_id, trust_score,
                        retrieval_count, last_retrieved, matured_at,
                        atrophy_marked_at, created_at, updated_at,
-                       split_parent_id, split_role)
-                       VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 'child')""",
+                       split_parent_id, split_role, origin)
+                       VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 'child', ?)""",
                     (ch["content"], user_id,
-                     ch.get("trust_score", 0.5), now_iso, now_iso, parent_id),
+                     ch.get("trust_score", 0.5), now_iso, now_iso, parent_id,
+                     origin),
                 )
                 child_id = int(ccur.lastrowid or 0)
                 # A failure here (e.g. dim mismatch) rolls the whole split —

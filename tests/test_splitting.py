@@ -350,7 +350,7 @@ def test_sibling_exemption_near_identical_sections_both_land(tmp_path):
     assert out2["status"] == "deduplicated"
     assert p2._storage.export_user("grace")["fact_count"] == 1
     kept = p2._storage.export_user("grace")["facts"][0]
-    assert kept["trust_score"] == 0.5  # the ceiling retires the write untouched
+    assert kept["trust_score"] == 0.52  # ceiling retires the write; W1 dedupe reinforces the survivor +0.02
     p._storage.close()
     p2._storage.close()
 
