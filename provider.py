@@ -42,6 +42,11 @@ _MAX_PER_FACT_TOKENS = SURFACE_BUDGET_TOKENS // 4
 # carries no information — leave it dark instead of surfacing a fragment.
 _MIN_TAIL_TOKENS = 8
 
+# Already-known suppression: a fact surfaced by prefetch stays out of this
+# session's auto-injection pool for the next K prefetches (user turns), so
+# repeated turns don't re-spend the budget on what the model just saw.
+SUPPRESSION_TURNS = 4
+
 # W1 write-path hardening: one stored fact caps at 1,200 chars; duplicate
 # writes reinforce the surviving fact with a bounded bump toward a ceiling.
 _MAX_FACT_CHARS = 1200
@@ -172,6 +177,7 @@ class LimbicMemoryProvider(MemoryProvider):
         self._session_user_id: dict[str, str] = {}  # session_id → user_id
         self._session_buffer: dict[str, list] = {}  # session_id → last injected fact refs
         self._session_turns: dict[str, int] = {}  # session_id → prefetch sequence number
+        self._suppression_index: dict[str, dict[int, int]] = {}  # session_id → {fact_id: surfaced seq}
         self._session_guardian_of: dict[str, list[str]] = {}  # session_id → guarded users
         self._session_display_name: dict[str, str] = {}  # session_id → display name
         self._session_scope: dict[str, str] = {}  # session_id → scope (adult/child)
@@ -1965,6 +1971,30 @@ class LimbicMemoryProvider(MemoryProvider):
                 self._bump_metric("prefetch_abstained")
                 return ""
 
+        # Already-known suppression: drop facts surfaced in the last K
+        # prefetches of this session BEFORE the budget, so the next-ranked
+        # fact fills the freed slot. Separate structure from _session_buffer
+        # (trust-signal state); suppressed facts are not recalled, so they
+        # get no retrieval/trust change and no telemetry row.
+        supp = getattr(self, "_suppression_index", None)
+        if supp is None:
+            self._suppression_index = supp = {}
+        with self._session_lock:
+            index = supp.get(session_id) or {}
+            if index:
+                for fid in [f for f, s in index.items()
+                            if session_turn - s >= SUPPRESSION_TURNS]:
+                    del index[fid]
+                if not index:
+                    supp.pop(session_id, None)
+            known = set(index)
+        if known:
+            kept = [r for r in results if r.get("fact_id") not in known]
+            n_suppressed = len(results) - len(kept)
+            if n_suppressed:
+                self._bump_metric("already_known_suppressed", n_suppressed)
+            results = kept
+
         # Surface budget: rank-ordered hard cap on surfaced tokens, cut
         # BEFORE retrieval metadata — a fact the budget kept dark was not
         # injected, and injection is what retrieval_count counts. The
@@ -1972,6 +2002,15 @@ class LimbicMemoryProvider(MemoryProvider):
         # keeps the composite-order head, but under mixed trust the fact
         # the guard gated on (max relevance) is not necessarily the head.
         results = _apply_surface_budget(results)
+        if results:
+            with self._session_lock:
+                if session_id not in supp and len(supp) >= self._MAX_SESSIONS:
+                    supp.pop(next(iter(supp)))
+                idx = supp.setdefault(session_id, {})
+                for fact in results:
+                    fid = fact.get("fact_id")
+                    if fid is not None:
+                        idx[fid] = session_turn
         if not results:
             self._bump_metric("prefetch_abstained")
 

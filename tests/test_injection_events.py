@@ -5,11 +5,21 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from limbic.provider import LimbicMemoryProvider  # noqa: E402
 from limbic.store_sqlite import SQLiteStorage  # noqa: E402
 from limbic.trust import TrustEngine  # noqa: E402
+
+
+@pytest.fixture
+def no_suppression(monkeypatch):
+    """These tests re-inject one fact on consecutive turns in one session."""
+    import limbic.provider as provider_mod
+    monkeypatch.setattr(provider_mod, "SUPPRESSION_TURNS", 0)
+
 
 DIMS = 32
 UID = "u1"
@@ -70,7 +80,7 @@ def _metrics(p):
     return p._storage.get_metrics()
 
 
-def test_prefetch_logs_features_post_budget_cosine_and_turn_number(tmp_path):
+def test_prefetch_logs_features_post_budget_cosine_and_turn_number(tmp_path, no_suppression):
     p = _provider(tmp_path)
     f1 = _fact(p, "Grace drinks green tea every morning")
     created = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
@@ -113,7 +123,7 @@ def test_prefetch_logs_features_post_budget_cosine_and_turn_number(tmp_path):
     assert m.get("prefetch_abstained", 0) == 0
 
 
-def test_outcomes_once_only_and_abstain_counters(tmp_path):
+def test_outcomes_once_only_and_abstain_counters(tmp_path, no_suppression):
     p = _provider(tmp_path)
     fid = _fact(p)
     row = _row(fid, FACT, 0.9)
@@ -212,7 +222,7 @@ def test_prune_90d_bounded_and_24h_gate_runs_before_abstain_return(tmp_path):
     assert _metrics(p)["prefetch_abstained"] == 3
 
 
-def test_injection_report_and_recall_counters(tmp_path):
+def test_injection_report_and_recall_counters(tmp_path, no_suppression):
     p = _provider(tmp_path)
     fid = _fact(p)
     row = _row(fid, FACT, 0.9)
