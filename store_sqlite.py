@@ -56,6 +56,22 @@ from .storage import LimbicStorage
 
 logger = logging.getLogger(__name__)
 
+# Injection-report band definitions (raw SQL, fixed v1 buckets).
+_RELEVANCE_BAND_SQL = (
+    "CASE WHEN relevance IS NULL THEN 'unknown' "
+    "WHEN relevance < 0.3 THEN '<0.3' "
+    "WHEN relevance < 0.5 THEN '0.3-0.5' "
+    "WHEN relevance < 0.7 THEN '0.5-0.7' "
+    "ELSE '>=0.7' END"
+)
+_TRUST_BAND_SQL = (
+    "CASE WHEN trust_at_surface IS NULL THEN 'unknown' "
+    "WHEN trust_at_surface < 0.3 THEN '<0.3' "
+    "WHEN trust_at_surface < 0.5 THEN '0.3-0.5' "
+    "WHEN trust_at_surface < 0.7 THEN '0.5-0.7' "
+    "ELSE '>=0.7' END"
+)
+
 # ── Cross-process writer lock (<db>.writer.lock) ─────────────────────
 # One exclusive flock serializes every write transaction across processes.
 _writer_fds: dict = {}  # (pid, abspath) -> [fd, refcount]
@@ -469,6 +485,12 @@ class SQLiteStorage(LimbicStorage):
         if "source" not in cols:
             db.execute("ALTER TABLE facts ADD COLUMN source TEXT DEFAULT 'agent'")
 
+        # Write origin: which call path wrote the row (tool / archive / mirror /
+        # compaction / seed). Nullable so pre-attribution rows stay unknown.
+        cols = {r["name"] for r in db.execute("PRAGMA table_info(facts)").fetchall()}
+        if "origin" not in cols:
+            db.execute("ALTER TABLE facts ADD COLUMN origin TEXT")
+
         # FTS5 virtual table for full-text search (external content table)
         db.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -585,6 +607,36 @@ class SQLiteStorage(LimbicStorage):
             )
         """)
 
+        # Injection-usefulness telemetry (W2): one row per surfaced fact.
+        # ids + numbers only — never message text or fact content. Outcome is
+        # written once at the next prefetch's trust evaluation; unresolved rows
+        # keep outcome NULL and age out via the 90-day prune.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS injection_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                session_id TEXT,
+                fact_id INTEGER NOT NULL,
+                relevance REAL,
+                trust_at_surface REAL,
+                rank INTEGER,
+                batch_size INTEGER,
+                outcome TEXT,
+                overlap REAL,
+                outcome_ts TEXT,
+                gate_p REAL,
+                gate_decision TEXT,
+                gap REAL,
+                recency_hours REAL,
+                retrieval_count INTEGER,
+                session_turn INTEGER,
+                query_chars INTEGER
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_injection_events_fact ON injection_events(fact_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_injection_events_ts ON injection_events(ts)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_injection_events_unresolved ON injection_events(outcome) WHERE outcome IS NULL")
+
         # Rule-negation tables retired: drop wherever earlier schema versions
         # created them.
         db.execute("DROP INDEX IF EXISTS idx_negation_fact")
@@ -613,10 +665,185 @@ class SQLiteStorage(LimbicStorage):
         except Exception:
             return {}
 
+    # ── Injection-usefulness telemetry (W2) ───────────────────────
+
+    def insert_injection_events(self, events: list[dict]) -> list[int]:
+        """Insert one row per surfaced fact; returns ids in input order.
+        Fails soft ([] on error): telemetry never breaks prefetch."""
+        ids: list[int] = []
+        if not events:
+            return ids
+        try:
+            def _txn():
+                for e in events:
+                    cur = self._db.execute(
+                        "INSERT INTO injection_events("
+                        "ts, session_id, fact_id, relevance, trust_at_surface, "
+                        "rank, batch_size, gap, recency_hours, retrieval_count, "
+                        "session_turn, query_chars, gate_p, gate_decision"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (e.get("ts"), e.get("session_id"), e.get("fact_id"),
+                         e.get("relevance"), e.get("trust_at_surface"),
+                         e.get("rank"), e.get("batch_size"), e.get("gap"),
+                         e.get("recency_hours"), e.get("retrieval_count"),
+                         e.get("session_turn"), e.get("query_chars"),
+                         e.get("gate_p"), e.get("gate_decision")))
+                    ids.append(cur.lastrowid)
+            self._write_txn(_txn)
+        except Exception:
+            return []
+        return ids
+
+    def update_injection_outcome(self, event_id: int, outcome: str, overlap: float) -> None:
+        """Write the once-only outcome for one event. `AND outcome IS NULL`
+        makes a second call a no-op; fails soft."""
+        try:
+            def _txn():
+                self._db.execute(
+                    "UPDATE injection_events SET outcome=?, overlap=?, outcome_ts=? "
+                    "WHERE id=? AND outcome IS NULL",
+                    (outcome, overlap, _now_iso(), event_id))
+            self._write_txn(_txn)
+        except Exception:
+            pass
+
+    def prune_injection_events(self, cutoff_iso: str, limit: int = 5000) -> int:
+        """Delete up to `limit` events older than cutoff (bounded, portable
+        SQL — no bare DELETE … LIMIT). Fails soft (0)."""
+        try:
+            def _txn():
+                cur = self._db.execute(
+                    "DELETE FROM injection_events WHERE id IN ("
+                    "SELECT id FROM injection_events WHERE ts < ? LIMIT ?)",
+                    (cutoff_iso, limit))
+                return cur.rowcount
+            return int(self._write_txn(_txn))
+        except Exception:
+            return 0
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        try:
+            row = self._db.execute(
+                "SELECT value FROM _limbic_meta WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else default
+        except Exception:
+            return default
+
+    def set_meta(self, key: str, value: str) -> None:
+        try:
+            def _txn():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO _limbic_meta(key, value) VALUES (?, ?)",
+                    (key, value))
+            self._write_txn(_txn)
+        except Exception:
+            pass
+
+    def set_metas(self, items: dict) -> None:
+        """Write several _limbic_meta keys in one transaction (W5 lifecycle)."""
+        def _txn():
+            for key, value in items.items():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO _limbic_meta(key, value) VALUES (?, ?)",
+                    (key, value))
+        self._write_txn(_txn)
+
+    def injection_labelled_rows(self, cutoff_iso: str, *, inclusive: bool = False,
+                                limit: int = 5000) -> list[dict]:
+        """Latest `limit` labelled events after cutoff, returned oldest-first.
+
+        Bounded SQL (inner LIMIT) so fitting never reads more than 5,000 rows.
+        Fails soft ([] on error)."""
+        op = ">=" if inclusive else ">"
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT * FROM (SELECT id, ts, outcome, relevance, gap, "
+                    "trust_at_surface, recency_hours, retrieval_count, rank, "
+                    "batch_size, session_turn, query_chars "
+                    "FROM injection_events WHERE ts " + op + " ? "
+                    "AND outcome IS NOT NULL "
+                    "ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts ASC, id ASC",
+                    (cutoff_iso, int(limit))).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:
+            return []
+
+    def injection_event_stats(self, cutoff_iso: str) -> dict:
+        """Raw aggregate over injection_events since cutoff (read side)."""
+        out: dict = {"events": 0, "outcomes": {}, "mean_overlap": None,
+                     "by_relevance": [], "by_trust": [], "gate": {}}
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT outcome, COUNT(*) AS n, AVG(overlap) AS mo "
+                    "FROM injection_events WHERE ts >= ? GROUP BY outcome",
+                    (cutoff_iso,)).fetchall()
+                out["outcomes"] = {
+                    (r["outcome"] or "unresolved"): r["n"] for r in rows}
+                out["events"] = sum(r["n"] for r in rows)
+                total_overlap = self._db.execute(
+                    "SELECT AVG(overlap) AS mo FROM injection_events "
+                    "WHERE ts >= ? AND overlap IS NOT NULL", (cutoff_iso,)).fetchone()
+                if total_overlap and total_overlap["mo"] is not None:
+                    out["mean_overlap"] = round(float(total_overlap["mo"]), 4)
+                for band_sql, key in ((_RELEVANCE_BAND_SQL, "by_relevance"),
+                                      (_TRUST_BAND_SQL, "by_trust")):
+                    brows = self._db.execute(
+                        f"SELECT {band_sql} AS band, COUNT(*) AS n, "
+                        "SUM(CASE WHEN outcome='continuation' THEN 1 ELSE 0 END) AS continuation, "
+                        "SUM(CASE WHEN outcome='correction' THEN 1 ELSE 0 END) AS correction, "
+                        "SUM(CASE WHEN outcome='unused' THEN 1 ELSE 0 END) AS unused, "
+                        "SUM(CASE WHEN outcome IS NULL THEN 1 ELSE 0 END) AS unresolved "
+                        "FROM injection_events WHERE ts >= ? GROUP BY band ORDER BY band",
+                        (cutoff_iso,)).fetchall()
+                    out[key] = [
+                        {"band": r["band"], "events": r["n"],
+                         "continuation": r["continuation"],
+                         "correction": r["correction"],
+                         "unused": r["unused"],
+                         "unresolved": r["unresolved"]}
+                        for r in brows]
+                grow = self._db.execute(
+                    "SELECT COUNT(*) AS total, "
+                    "SUM(CASE WHEN gate_p IS NOT NULL THEN 1 ELSE 0 END) AS gate_p, "
+                    "SUM(CASE WHEN gate_decision='inject' THEN 1 ELSE 0 END) AS inject, "
+                    "SUM(CASE WHEN gate_decision='abstain' THEN 1 ELSE 0 END) AS abstain "
+                    "FROM injection_events WHERE ts >= ?", (cutoff_iso,)).fetchone()
+                out["gate"] = {
+                    "events": grow["total"] or 0,
+                    "gate_p": grow["gate_p"] or 0,
+                    "inject": grow["inject"] or 0,
+                    "abstain": grow["abstain"] or 0,
+                }
+        except Exception:
+            pass
+        return out
+
+    def origin_stats(self) -> list[dict]:
+        """Facts per write origin with retrieval share and average trust.
+        NULL origin (pre-attribution rows) reports as 'unknown'."""
+        try:
+            rows = self._db.execute(
+                "SELECT COALESCE(origin, 'unknown') AS origin, COUNT(*) AS facts, "
+                "SUM(CASE WHEN retrieval_count > 0 THEN 1 ELSE 0 END) AS retrieved, "
+                "AVG(trust_score) AS avg_trust "
+                "FROM facts GROUP BY COALESCE(origin, 'unknown') ORDER BY facts DESC"
+            ).fetchall()
+            return [{
+                "origin": r["origin"],
+                "facts": r["facts"],
+                "retrieved_share": round((r["retrieved"] or 0) / r["facts"], 4) if r["facts"] else 0.0,
+                "avg_trust": round(r["avg_trust"] or 0.0, 4),
+            } for r in rows]
+        except Exception:
+            return []
+
     # ── Core CRUD ──────────────────────────────────────────────────
 
     def store(self, content: str, user_id: str, embedding: list[float],
-              metadata: dict, principal_vouched: bool = False) -> int:
+              metadata: dict, principal_vouched: bool = False,
+              origin: str | None = None) -> int:
         if room_shaped_user_id(user_id) and not principal_vouched:
             raise ValueError(
                 f"user-scope boundary: room-shaped user_id {user_id!r} "
@@ -633,6 +860,7 @@ class SQLiteStorage(LimbicStorage):
             metadata.get("created_at", now_iso),
             metadata.get("updated_at", now_iso),
             metadata.get("source", "agent"),
+            origin,
         )
         def _txn():
             # AUTOINCREMENT assigns fact_id; lastrowid links the vec row.
@@ -640,8 +868,8 @@ class SQLiteStorage(LimbicStorage):
                 """INSERT INTO facts (content, user_id, trust_score,
                    retrieval_count, last_retrieved,
                    matured_at, atrophy_marked_at, created_at, updated_at,
-                   source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   source, origin)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params
             )
             fact_id = int(cur.lastrowid or 0)
@@ -658,7 +886,8 @@ class SQLiteStorage(LimbicStorage):
 
     def store_split(self, content: str, user_id: str,
                     children: list[dict],
-                    principal_vouched: bool = False) -> dict:
+                    principal_vouched: bool = False,
+                    origin: str | None = None) -> dict:
         """Atomic soft-split write (sprint C5).
 
         One transaction lands the parent provenance row (content-only, NO
@@ -686,9 +915,9 @@ class SQLiteStorage(LimbicStorage):
                 """INSERT INTO facts (content, user_id, trust_score,
                    retrieval_count, last_retrieved, matured_at,
                    atrophy_marked_at, created_at, updated_at,
-                   split_parent_id, split_role)
-                   VALUES (?, ?, 0.5, 0, NULL, NULL, NULL, ?, ?, NULL, 'parent')""",
-                (content, user_id, now_iso, now_iso),
+                   split_parent_id, split_role, origin)
+                   VALUES (?, ?, 0.5, 0, NULL, NULL, NULL, ?, ?, NULL, 'parent', ?)""",
+                (content, user_id, now_iso, now_iso, origin),
             )
             parent_id = int(cur.lastrowid or 0)
 
@@ -698,10 +927,11 @@ class SQLiteStorage(LimbicStorage):
                     """INSERT INTO facts (content, user_id, trust_score,
                        retrieval_count, last_retrieved, matured_at,
                        atrophy_marked_at, created_at, updated_at,
-                       split_parent_id, split_role)
-                       VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 'child')""",
+                       split_parent_id, split_role, origin)
+                       VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 'child', ?)""",
                     (ch["content"], user_id,
-                     ch.get("trust_score", 0.5), now_iso, now_iso, parent_id),
+                     ch.get("trust_score", 0.5), now_iso, now_iso, parent_id,
+                     origin),
                 )
                 child_id = int(ccur.lastrowid or 0)
                 # A failure here (e.g. dim mismatch) rolls the whole split —

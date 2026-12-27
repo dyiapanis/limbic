@@ -1,6 +1,6 @@
 # Limbic — Opaque Memory System Specification
 
-**Version 0.9.13** · Author: D Yiapanis · License: MIT
+**Version 1.0.0** · Author: D Yiapanis · License: MIT
 
 ## Overview
 
@@ -453,6 +453,11 @@ If recall is poor, you change the environment:
 - Facts fading too fast? The decay half-life is adaptive — feed the system steady retrieval traffic on the facts that matter
 - System not learning? Feed it more experiences (more water)
 
+**1.0.0 adds no keys to `limbic.yaml`.** Write provenance, injection telemetry,
+the 4-turn suppression window and the learned gate are fixed constants
+(thresholds in the v1.0.0 guardrails stanza below); rollback is the prior
+plugin/tag.
+
 ### Shipped guardrails — 2026-11-22 fleet-memory sprint (acceptance stanza)
 
 The sprint's reviewed per-card set — C1 quality instrument, C2 correction dock,
@@ -499,6 +504,77 @@ deploy-acceptance record for the sprint composition (`455e631..dev`).
   records the empty margin at 0.333–0.4595: the widest absent-topic lookalike
   still clears 0.50 by 0.0405 — the floor sits mid-gap; "better silent than
   false" stands.
+
+### Shipped guardrails — v1.0.0 (provenance, injection telemetry, suppression, learned gate)
+
+1.0.0 adds four mechanisms and **zero config keys**: `limbic.yaml` is unchanged
+and every threshold below is a fixed module constant. Rollback is the prior
+plugin/tag; schema changes are additive. Learning is automatic — no activation
+step and no shipped model. Query composition (W3) is deferred.
+
+- **Write provenance (`facts.origin`).** Which write path created the row:
+  `tool` (agent `remember`), `archive` (reconsolidation write-back), `mirror`
+  (built-in memory mirror), `compaction` (pre-compress extraction), `seed`
+  (baseline seeding). Provenance only, never a retrieval knob; pre-attribution
+  rows read as `unknown`. `write_origins()` reports facts per origin with the
+  retrieved share and mean trust. Pre-compress extraction filters each
+  `(role, text)` candidate **before** the per-compression `[:3]` slice — host
+  scaffold, turns over 300 chars, and turns without a durable marker or a
+  third-person statement are skipped, never truncated — and skips
+  near-duplicates above 0.80 cosine. One stored fact is capped at 1,200 chars;
+  a single blob over the cap is refused with zero rows.
+- **Injection telemetry (`injection_events` in `limbic.db`).** One row per
+  surfaced fact, written after the budget and before the retrieval bump: `ts,
+  session_id, fact_id, relevance, trust_at_surface, rank, batch_size, gap,
+  recency_hours, retrieval_count, session_turn, query_chars`, plus `gate_p` /
+  `gate_decision` and the outcome columns `outcome, overlap, outcome_ts`. Ids
+  and numbers only — never message text or fact content. Outcome is written
+  once at the next prefetch: `continuation` (overlap > 0.3, no correction cue)
+  is the useful proxy, `correction` (correction cue + overlap > 0.3) the
+  harmful proxy, `unused` neither; unresolved rows keep `outcome` NULL
+  (abandoned sessions, not negatives). **Retention 90 days**, pruned at most
+  once per 24 h before any abstain return. `injection_report(days=30)` reads it
+  back with class counts, mean overlap, relevance/trust bands and the
+  recall-metric denominators; the labels are behavioural proxies, not ground
+  truth.
+- **Fixed suppression window.** A fact surfaced in a prefetch is suppressed
+  for the next `SUPPRESSION_TURNS = 4` prefetches of the same session, dropped
+  **before** the surface budget so the next-ranked fact fills the slot.
+  Per-session and bounded like the trust buffer; suppressed facts get no
+  retrieval or trust change and no telemetry row. `facts_per_turn` and
+  `recall()` are untouched. Fixed constant: no K switch, no config key.
+- **Learned silence gate (automatic, per profile).** A 9-feature L2-regularised
+  class-balanced logistic combiner (`relevance, gap, trust_at_surface,
+  recency_hours, retrieval_count, rank, batch_size, session_turn,
+  query_chars`; missing values imputed at the training mean so the z-score is
+  0; `std < 1e-12` clamped to 1.0) stored as JSON in `_limbic_meta.gate_model`,
+  with state in `_limbic_meta.gate_state` and timestamps in `gate_lifecycle`.
+  No shipped model, no inference-time LLM.
+  - **Lifecycle** — 24 h-gated maintenance, run before any abstain return:
+    `floors` → `shadow` → `learned` → 30-day recalibration. A fresh profile on
+    `floors` with no model is byte-identical to pre-1.0 behaviour and its
+    `gate_state` is absent or `floors`.
+  - **Floors → shadow** — ≥300 labelled rows since `gate_epoch`, ≥30 per class;
+    chronological 70/30 split; holdout AUC ≥ 0.55 and Brier < class-prior
+    Brier. Label is `continuation` (1) vs `correction`/`unused` (0). A failed
+    fit retries in 7 days.
+  - **Shadow** — scores and records `gate_p` / `gate_decision` without
+    changing decisions. Promotion needs ≥14 days and ≥300 graded rows, then
+    ≥30 would-abstain, ≤10 % continuation among would-abstain and ≤50 % of
+    graded rows. Otherwise the model is discarded, state returns to `floors`,
+    retry in 7 days.
+  - **Learned** — subtract-only: candidates with `p < 0.5` are skipped, and a
+    non-empty post-budget list never empties (the highest-`p` fact is kept; an
+    empty post-budget list injects zero). A skipped fact leaves no trace — no
+    suppression entry, no retrieval bump, no event row.
+  - **Recalibration** — due 30 days after promotion; re-enters `shadow` with
+    ≥14 days and ≥600 fresh graded rows. The candidate must pass the fit gate
+    and the promotion gates and beat the incumbent's Brier on the held-out
+    slice, else the incumbent stays. Both branches set the next due date 30
+    days out.
+  - **Malformed model** — under `shadow`/`learned`, a missing or invalid model
+    logs one WARNING, clears `gate_model`, returns to `floors` and retries in
+    7 days.
 
 ---
 
@@ -688,6 +764,7 @@ Each fact is a row in the `facts` table:
     "embedding": [1024 floats],  # BLOB — float32 vector stored via sqlite-vec (bundled model dims)
     "content": "City Marathon 2026 — sub 4hr goal, race day Aug 30",
     "user_id": "grace",
+    "origin": "tool",            # write path that created the row (tool/archive/mirror/compaction/seed; NULL → unknown)
     "trust_score": 0.89,         # decayed value (apply_decay writes this every turn)
     "retrieval_count": 3,
     "last_retrieved": "2026-07-14T22:00:00Z",
@@ -983,6 +1060,13 @@ STEP 4: Gating — relevance floor + top-confidence guard
   gated.sort(key=composite, reverse=True)
   injected = gated[:facts_per_turn]
 
+STEP 4a: Suppression, budget, learned gate, telemetry (1.0.0)
+  # Drop facts surfaced in the last SUPPRESSION_TURNS=4 prefetches of this session
+  # BEFORE the budget, so the next-ranked fact fills the freed slot.
+  injected = apply_surface_budget(injected)   # rank-ordered token cap, SURFACE_BUDGET_TOKENS = 800
+  injected = apply_learned_gate(injected)     # shadow: recorded only; learned: skip p < 0.5 (never empties a non-empty list)
+  # one injection_events row per surviving fact, written BEFORE the retrieval bump below
+
 STEP 5: Update retrieval metadata
   for fact in injected:
     retrieval_count += 1
@@ -1158,7 +1242,7 @@ Concurrent sessions: session-keyed user_id cache with threading.Lock.
 ```yaml
 # plugin.yaml
 name: limbic
-version: 0.9.13
+version: 1.0.0
 description: "Self-organising memory system. Opaque, adaptive, self-contained. Modelled on the biological limbic system."
 author: "D Yiapanis"
 kind: exclusive
@@ -1227,4 +1311,4 @@ Metrics: total facts, average trust, matured count, faded count (facts below 0.3
 
 ## Implementation Status
 
-All mechanisms described in this spec are implemented — every declared interface member is overridden, and every adaptive parameter named here is read by the engine.
+All mechanisms described in this spec are implemented — every declared interface member is overridden, and every adaptive parameter named here is read by the engine. Query composition (W3) is deferred.

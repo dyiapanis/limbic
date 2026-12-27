@@ -20,6 +20,25 @@ from typing import Any, Dict, List, Optional
 from agent.memory_provider import MemoryProvider, RecallStatus
 
 from .embeddings import create_embedder, LimbicEmbedder
+from .gate import (
+    GATE_P_THRESHOLD,
+    GATE_SEED,
+    MIN_CLASS_ROWS,
+    MIN_FIT_ROWS,
+    GateFitError,
+    GateModelError,
+    abstain_stats,
+    brier_score,
+    dump_gate_model,
+    evaluate_model,
+    fit_gate_model,
+    load_gate_model,
+    outcome_rate,
+    passes_fit_gate,
+    promoted,
+    score_matrix,
+    split_70_30,
+)
 from .nli import create_nli_classifier, LimbicNLI
 from .splitting import split_structured
 from .storage import LimbicStorage
@@ -42,10 +61,83 @@ _MAX_PER_FACT_TOKENS = SURFACE_BUDGET_TOKENS // 4
 # carries no information — leave it dark instead of surfacing a fragment.
 _MIN_TAIL_TOKENS = 8
 
+# Already-known suppression: a fact surfaced by prefetch stays out of this
+# session's auto-injection pool for the next K prefetches (user turns), so
+# repeated turns don't re-spend the budget on what the model just saw.
+SUPPRESSION_TURNS = 4
+
+# W1 write-path hardening: one stored fact caps at 1,200 chars; duplicate
+# writes reinforce the surviving fact with a bounded bump toward a ceiling.
+_MAX_FACT_CHARS = 1200
+_REINFORCE_TRUST_BUMP = 0.02
+_REINFORCE_TRUST_CAP = 0.95
+
+# W5 learned silence gate lifecycle. Constants, not config: the gate is
+# always on and self-manages (floors → shadow → learned → recalibration).
+_GATE_MAINTENANCE_INTERVAL_S = 24 * 3600
+_GATE_RETRY_S = 7 * 24 * 3600
+_GATE_SHADOW_MIN_DAYS = 14
+_GATE_SHADOW_MIN_ROWS = 300
+_GATE_RECAL_MIN_ROWS = 600
+_GATE_RECAL_PERIOD_S = 30 * 24 * 3600
+
+
+def _parse_ts(value) -> datetime | None:
+    """Parse a stored ISO timestamp (or datetime) to aware UTC; None if bad."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate (~4 chars/token); matches the eval estimator."""
     return max(1, len(text) // 4) if text else 0
+
+
+def _feature_records(results: list[dict], query: str,
+                     session_turn: int) -> list[dict]:
+    """W2 surface-time feature snapshot rows, one per candidate.
+
+    Also the W5 gate feature vectors: same post-budget list, same 9 values,
+    so stored telemetry and gate scoring can never diverge.
+    """
+    now = datetime.now(timezone.utc)
+    n = len(results)
+    out = []
+    for i, fact in enumerate(results):
+        rel = fact.get("relevance")
+        gap = (float(rel or 0.0) - float(results[i + 1].get("relevance") or 0.0)
+               if i + 1 < n else 0.0)
+        ref = fact.get("last_retrieved") or fact.get("created_at")
+        try:
+            if isinstance(ref, datetime):
+                dt = ref if ref.tzinfo else ref.replace(tzinfo=timezone.utc)
+            else:
+                dt = datetime.fromisoformat(str(ref).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            recency_hours = max(0.0, (now - dt).total_seconds() / 3600.0)
+        except Exception:
+            recency_hours = 0.0
+        out.append({
+            "fact_id": fact.get("fact_id"),
+            "relevance": float(rel) if rel is not None else None,
+            "trust_at_surface": float(fact.get("trust_score", 0.5)),
+            "rank": i,
+            "batch_size": n,
+            "gap": gap,
+            "recency_hours": recency_hours,
+            "retrieval_count": int(fact.get("retrieval_count", 0) or 0),
+            "session_turn": session_turn,
+            "query_chars": len(query or ""),
+        })
+    return out
 
 
 def _apply_surface_budget(results: list[dict]) -> list[dict]:
@@ -165,6 +257,8 @@ class LimbicMemoryProvider(MemoryProvider):
         # Session state
         self._session_user_id: dict[str, str] = {}  # session_id → user_id
         self._session_buffer: dict[str, list] = {}  # session_id → last injected fact refs
+        self._session_turns: dict[str, int] = {}  # session_id → prefetch sequence number
+        self._suppression_index: dict[str, dict[int, int]] = {}  # session_id → {fact_id: surfaced seq}
         self._session_guardian_of: dict[str, list[str]] = {}  # session_id → guarded users
         self._session_display_name: dict[str, str] = {}  # session_id → display name
         self._session_scope: dict[str, str] = {}  # session_id → scope (adult/child)
@@ -448,6 +542,17 @@ class LimbicMemoryProvider(MemoryProvider):
     # the string: straight, curly, single and double.
     _QUOTE_OPENERS = "\"'\u201c\u201d\u2018\u2019"
 
+    # Hook admission (W1): bare questions/requests are conversational, not
+    # third-person statements. Interrogative/request openers and first/
+    # second-person leads are skipped before the [:3] slice.
+    _QUESTION_OR_REQUEST_RE = re.compile(
+        r"^(?:who|what|when|where|why|how|which|can|could|would|should|do|does|did"
+        r"|is|are|was|were|will|shall|may|might|please|let'?s?|let\s+me)\b",
+        re.IGNORECASE)
+    _FIRST_SECOND_PERSON_RE = re.compile(
+        r"^(?:i|i'?m|i'?ve|i'?d|i'?ll|my|me|we|we'?re|we'?ve|our|us|you|you'?re|your)\b",
+        re.IGNORECASE)
+
     # R3 (audit F4) write-path gate: verbatim non-memory artifacts — task
     # -board card text pasted as a fact, dispatcher notices, document bodies
     # (README/plugin docs) with no memory content. Audit: ~7% of the facts
@@ -531,6 +636,52 @@ class LimbicMemoryProvider(MemoryProvider):
             return True
         return bool(self._REQUEST_INTENT_RE.search(text))
 
+    def _is_third_person_statement(self, text: str) -> bool:
+        """W1 hook admission: a statement, not a bare question or request."""
+        t = (text or "").strip()
+        if not t or t.endswith("?"):
+            return False
+        return not (self._QUESTION_OR_REQUEST_RE.match(t)
+                    or self._FIRST_SECOND_PERSON_RE.match(t))
+
+    def _bump_metric(self, key: str, n: int = 1) -> None:
+        """Write-path counter on the existing recall_metrics table (W1)."""
+        bumps = getattr(self._storage, "bump_metric", None)
+        if bumps is None:
+            return
+        try:
+            bumps(key, n)
+        except Exception:
+            pass
+
+    def _write_metrics(self) -> dict:
+        getters = getattr(self._storage, "get_metrics", None)
+        if getters is None:
+            return {}
+        try:
+            return {k: v for k, v in getters().items() if k.startswith("write_")}
+        except Exception:
+            return {}
+
+    def _reinforce_fact(self, fact_id: int | None) -> None:
+        """Dedupe reinforcement: saturating trust bump toward the cap plus a
+        fresh last_retrieved (decay anchor only — not a ranking feature)."""
+        if fact_id is None:
+            return
+        try:
+            fact = self._storage.get(fact_id)
+            if not fact:
+                return
+            trust = float(fact.get("trust_score") or 0.0)
+            new_trust = trust + min(_REINFORCE_TRUST_BUMP,
+                                    max(0.0, _REINFORCE_TRUST_CAP - trust))
+            self._storage.update(fact_id, trust_score=new_trust,
+                                 last_retrieved=_now_iso())
+            self._bump_metric("write_reinforced")
+        except Exception as e:
+            logger.debug("limbic: dedupe reinforcement failed for fact %s: %s",
+                         fact_id, e)
+
     def _non_memory_verdict(self, content: str) -> str | None:
         """Reason string when content is a verbatim non-memory artifact.
 
@@ -562,13 +713,17 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def remember(self, content: str, user_id: str | None = None,
                  session_id: str | None = None,
-                 source: str = "agent") -> dict:
+                 source: str = "agent",
+                 origin: str = "tool") -> dict:
         """Store a fact. The hippocampus encodes experience into memory.
 
         source="archive" is the reconsolidation write-back lane:
         the calling agent distills an echo-served excerpt into an atomic fact
         and files it with archive provenance. Plugin stays no-LLM — all
         distillation is the caller's.
+
+        origin records which write path produced the row (tool/archive/
+        mirror/compaction/seed); it is provenance only, never a retrieval knob.
         """
         if not self._initialised:
             return {"error": "Limbic not initialised"}
@@ -576,6 +731,14 @@ class LimbicMemoryProvider(MemoryProvider):
         if source not in ("agent", "archive"):
             return {"status": "rejected_source",
                     "reason": "source must be 'agent' or 'archive'"}
+        if source == "archive":
+            origin = "archive"
+
+        # Echo→write boundary defense: surface scaffolding and credential
+        # shapes in context must never become permanent facts. Redact at the
+        # top so every downstream gate, split and embedding derives from the
+        # redacted text (W1; subsumes the archive-only pass).
+        content = _redact_secrets(_strip_scaffold(content))
 
         uid = user_id or self._get_user_id(session_id or "")
         if uid is None:
@@ -588,13 +751,6 @@ class LimbicMemoryProvider(MemoryProvider):
             logger.info("limbic: rejected archive write-back without pending echo (uid=%s)", uid)
             return {"status": "rejected_archive",
                     "reason": "No echo excerpt was served for this user — nothing to reconsolidate."}
-
-        # Echo→write boundary defense: the archive may show
-        # secrets and session scaffolding in context that must never become
-        # permanent portable facts. Re-apply the surface-boundary redaction
-        # and scaffold strip at admission, regardless of caller diligence.
-        if source == "archive":
-            content = _redact_secrets(_strip_scaffold(content))
 
         manifest_ok = False
         # L3 (plan 2026-10-24): unresolved/garbage ids must not become memory
@@ -640,12 +796,14 @@ class LimbicMemoryProvider(MemoryProvider):
         if room_shaped_user_id(uid) and not manifest_ok:
             logger.warning(
                 "limbic: rejected room-scoped user_id %r — wrong-principal scope", uid)
+            self._bump_metric("write_rejected_room")
             return {"status": "rejected_room_scoped",
                     "reason": "user_id names a room/platform id, not a principal"}
 
         # Reject ephemeral date facts — they go stale and cause confusion
         if self._is_ephemeral_date_fact(content):
             logger.info("limbic: rejected ephemeral date fact (fact_id none, len=%d)", len(content))
+            self._bump_metric("write_rejected_ephemeral")
             return {"status": "rejected_ephemeral_date", "reason": "Date facts go stale — the system prompt provides the current date."}
 
         # L3 (plan 2026-10-24): host-frame junk gate — the gateway's own
@@ -663,6 +821,7 @@ class LimbicMemoryProvider(MemoryProvider):
                       "[kanban] Task"):
             if frame in content:
                 logger.info("limbic: rejected host-frame text (len=%d)", len(content))
+                self._bump_metric("write_rejected_scaffold")
                 return {"status": "rejected_host_frame",
                         "reason": "session framing text is not a fact"}
 
@@ -674,6 +833,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if not_memory is not None:
             logger.info("limbic: rejected non-memory content (len=%d, class=%s)",
                         len(content), not_memory)
+            self._bump_metric("write_rejected_non_memory")
             return {"status": "rejected_not_memory", "reason": not_memory}
 
         # Fragment gate (sprint C6 — the plan's 40-char threshold absorbed
@@ -697,6 +857,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if len(stripped) < gate_chars and len(stripped.split()) < gate_words:
             logger.info("limbic: rejected fragment (len=%d, words=%d)",
                         len(stripped), len(stripped.split()))
+            self._bump_metric("write_rejected_fragment")
             return {"status": "rejected_fragment",
                     "reason": f"Too short to be a durable fact (<{gate_chars} chars and <{gate_words} words)."}
         # Echo leg fires on the atomic lane only — structured blobs
@@ -705,6 +866,7 @@ class LimbicMemoryProvider(MemoryProvider):
         if self._is_self_echo(stripped) and not self._would_soft_split(stripped):
             logger.info("limbic: rejected fragment (len=%d, class=self_echo)",
                         len(stripped))
+            self._bump_metric("write_rejected_fragment")
             return {"status": "rejected_fragment",
                     "reason": "Verbatim self-repeat carries no new fact."}
         if not self._has_durable_marker(stripped):
@@ -712,16 +874,19 @@ class LimbicMemoryProvider(MemoryProvider):
                     and stripped.rstrip('"\'\u201d\u2019 ').endswith("?")):
                 logger.info("limbic: rejected fragment (len=%d, class=verbatim_question)",
                             len(stripped))
+                self._bump_metric("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": "Verbatim question is conversational, not a durable fact."}
             if len(stripped) < gate_flat and self._make_principal_re() is not None:
                 logger.info("limbic: rejected fragment (len=%d, words=%d, class=subthreshold)",
                             len(stripped), len(stripped.split()))
+                self._bump_metric("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": f"Sub-threshold utterance with no durable marker (<{gate_flat} chars)."}
             if len(stripped) < self._CHAT_SPEECH_MAX and stripped and stripped[0] in self._QUOTE_OPENERS:
                 logger.info("limbic: rejected fragment (len=%d, class=quoted_speech)",
                             len(stripped))
+                self._bump_metric("write_rejected_fragment")
                 return {"status": "rejected_fragment",
                         "reason": "Quoted speech without provenance is conversational, not a durable fact."}
 
@@ -738,10 +903,21 @@ class LimbicMemoryProvider(MemoryProvider):
         # Archive write-backs skip the splitter: the lane is atomic-facts-only
         # — a splittable blob means the caller failed to distill.
         if source == "agent":
-            split_result = self._plan_soft_split(content, uid, manifest_ok=manifest_ok)
+            split_result = self._plan_soft_split(content, uid, manifest_ok=manifest_ok,
+                                                 origin=origin)
             if split_result is not None:
                 return split_result
 
+        # Cap one stored fact at 1,200 chars (W1) — after the split attempt so
+        # structured content can land as legal children; a single blob over
+        # the cap is refused with zero rows.
+        if len(content) > _MAX_FACT_CHARS:
+            logger.info("limbic: rejected oversized fact (len=%d, max=%d)",
+                        len(content), _MAX_FACT_CHARS)
+            self._bump_metric("write_rejected_length")
+            return {"status": "rejected_length",
+                    "reason": f"Fact exceeds the {_MAX_FACT_CHARS}-char cap.",
+                    "chars": len(content), "max_chars": _MAX_FACT_CHARS}
 
         # Generate embedding
         embedding = self._embedder.embed(content)
@@ -760,6 +936,8 @@ class LimbicMemoryProvider(MemoryProvider):
         # pre-insert store).
         scan = self._nli_scan(similar, content)
         if scan["decision"] == "dedup":
+            self._bump_metric("write_dedup")
+            self._reinforce_fact(scan["dedup_fact_id"])
             # Ceiling contradiction (R2): dedup ONLY the write. Owner order
             # 2026-12-06 stripped telemetry — no evidence record ships; the
             # bare flag still rides the return.
@@ -793,7 +971,9 @@ class LimbicMemoryProvider(MemoryProvider):
                 "source": source,
             },
             principal_vouched=manifest_ok,
+            origin=origin,
         )
+        self._bump_metric("write_stored")
 
         logger.debug("limbic: stored fact_id=%d user=%s trust=%.2f surprise=%.2f",
                      fact_id, uid, initial_trust, surprise)
@@ -1008,7 +1188,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 "contradicted_ids": contradicted_ids}
 
     def _plan_soft_split(self, content: str, uid: str,
-                         manifest_ok: bool = False) -> dict | None:
+                         manifest_ok: bool = False,
+                         origin: str = "tool") -> dict | None:
         """Atomic soft-split path (sprint C5); None falls through to the
         whole-fact write.
 
@@ -1046,6 +1227,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 # Redundant with a PRE-EXISTING fact (never a sibling, which
                 # is not in the store yet) — dropped the way a whole write
                 # would be; the parent keeps its full text.
+                self._bump_metric("write_dedup")
+                self._reinforce_fact(scan["dedup_fact_id"])
                 continue
             children.append({
                 "content": frag,
@@ -1060,8 +1243,19 @@ class LimbicMemoryProvider(MemoryProvider):
             # minting a parent row for nothing.
             return {"status": "deduplicated", "deduplicated_parts": len(frags)}
 
+        # Every child must respect the 1,200-char fact cap (W1) — checked
+        # before store_split so a refusal writes zero parent/child rows.
+        if any(len(ch["content"]) > _MAX_FACT_CHARS for ch in children):
+            logger.info("limbic: rejected oversized split child (max=%d)", _MAX_FACT_CHARS)
+            self._bump_metric("write_rejected_length")
+            return {"status": "rejected_length",
+                    "reason": f"Split child exceeds the {_MAX_FACT_CHARS}-char cap.",
+                    "max_chars": _MAX_FACT_CHARS}
+
         stored = self._storage.store_split(content, uid, children,
-                                           principal_vouched=manifest_ok)
+                                           principal_vouched=manifest_ok,
+                                           origin=origin)
+        self._bump_metric("write_stored_split")
         logger.debug("limbic: stored split parent=%d children=%d user=%s",
                      stored["parent_fact_id"], len(stored["child_fact_ids"]), uid)
 
@@ -1368,10 +1562,12 @@ class LimbicMemoryProvider(MemoryProvider):
         if uid is None:
             return {"error": "No user_id resolved", "results": [], "count": 0}
 
+        self._bump_metric("recall_turns")
         results = self._search(query, uid, session_id=session_id or "")
         if self._trust is None:
             return {"error": "Limbic not initialised", "results": [], "count": 0}
         if not results:
+            self._bump_metric("recall_abstained")
             floor = self._trust.get("recall_confidence_floor")
             resp: dict = {"results": [], "count": 0,
                           "status": "no_confident_match", "top_score": 0.0,
@@ -1394,6 +1590,7 @@ class LimbicMemoryProvider(MemoryProvider):
         conf_floor = trust.get("recall_confidence_floor")
         top = max(float(r.get("relevance", r.get("composite_score", 0.0)) or 0.0) for r in results)
         if top < conf_floor:
+            self._bump_metric("recall_abstained")
             top_row = max(results, key=lambda r: float(
                 r.get("relevance", r.get("composite_score", 0.0)) or 0.0))
             resp = {"results": [], "count": 0, "status": "no_confident_match",
@@ -1689,6 +1886,370 @@ class LimbicMemoryProvider(MemoryProvider):
 
     # ── Prefetch (Thalamus → Prefrontal Cortex) ───────────────────
 
+    _INJECTION_RETENTION_DAYS = 90
+    _PRUNE_INJECTION_INTERVAL_S = 86400
+
+    def _next_session_turn(self, session_id: str) -> int:
+        """Per-session prefetch sequence number (same for every row of a turn)."""
+        turns = getattr(self, "_session_turns", None)
+        if turns is None:
+            self._session_turns = turns = {}
+        with self._session_lock:
+            if session_id not in turns and len(turns) >= self._MAX_SESSIONS:
+                turns.pop(next(iter(turns)))
+            turn = turns.get(session_id, 0) + 1
+            turns[session_id] = turn
+        return turn
+
+    # ── W5 learned silence gate (always on, self-managing) ────────────
+
+    def _gate_lifecycle(self, store) -> dict:
+        raw = store.get_meta("gate_lifecycle", "") if store is not None else ""
+        try:
+            life = json.loads(raw) if raw else {}
+        except Exception:
+            life = {}
+        return life if isinstance(life, dict) else {}
+
+    def _gate_read_state(self):
+        """(state, model); a missing/invalid model under shadow/learned falls
+        back to floors with one WARNING and a persisted 7d retry."""
+        store = self._storage
+        if store is None or not hasattr(store, "get_meta"):
+            return "floors", None
+        state = str(store.get_meta("gate_state", "floors") or "floors").strip()
+        if state not in ("floors", "shadow", "learned"):
+            state = "floors"
+        if state not in ("shadow", "learned"):
+            # Absent/floors state with no model is a silent fresh install.
+            return "floors", None
+        raw = store.get_meta("gate_model", "")
+        try:
+            return state, load_gate_model(raw)
+        except GateModelError as e:
+            self._gate_fallback(state, str(e))
+            return "floors", None
+
+    def _gate_fallback(self, state: str, reason: str) -> None:
+        store = self._storage
+        logger.warning(
+            "limbic: learned gate fallback to floors (state=%s): %s; "
+            "clearing model and retrying in 7d", state, reason)
+        if store is None or not hasattr(store, "set_metas"):
+            return
+        now = datetime.now(timezone.utc)
+        life = self._gate_lifecycle(store)
+        life["retry_after"] = (now + timedelta(
+            seconds=_GATE_RETRY_S)).isoformat()
+        life["recalibrating"] = False
+        try:
+            store.set_metas({
+                "gate_model": "",
+                "gate_state": "floors",
+                "gate_lifecycle": json.dumps(life, sort_keys=True),
+            })
+        except Exception as e:
+            logger.warning("limbic: gate fallback persist failed: %s", e)
+
+    def _maybe_gate_maintenance(self) -> None:
+        """W5 24h-gated automatic gate lifecycle.
+
+        Called from prefetch() before the abstain return so abstain-only
+        profiles advance. Exceptions leave persisted state unchanged.
+        """
+        store = self._storage
+        if (store is None or not hasattr(store, "get_meta")
+                or not hasattr(store, "set_metas")):
+            return
+        try:
+            now = datetime.now(timezone.utc)
+            life = self._gate_lifecycle(store)
+            last = _parse_ts(life.get("last_maintenance_ts"))
+            if (last is not None
+                    and (now - last).total_seconds() < _GATE_MAINTENANCE_INTERVAL_S):
+                return
+            state, model = self._gate_read_state()
+            # Re-read: _gate_read_state may have persisted a fallback reset.
+            life = self._gate_lifecycle(store)
+            if state in ("shadow", "learned") and model is None:
+                # _gate_read_state already reset and persisted the fallback.
+                life["last_maintenance_ts"] = now.isoformat()
+                store.set_metas({
+                    "gate_lifecycle": json.dumps(life, sort_keys=True)})
+                return
+            updates = self._gate_maintenance_transition(
+                store, state, model, life, now)
+            if updates:
+                store.set_metas(updates)
+        except Exception as e:
+            logger.warning(
+                "limbic: gate maintenance failed (state unchanged): %s", e)
+
+    def _gate_maintenance_transition(self, store, state: str, model,
+                                     life: dict, now: datetime) -> dict:
+        """Compute the next lifecycle state; caller persists `updates`."""
+        now_s = now.isoformat()
+        updates: dict = {}
+        if not life.get("gate_epoch"):
+            life["gate_epoch"] = now_s  # set once; every count/fit uses ts >
+        epoch = life["gate_epoch"]
+
+        if state == "floors":
+            updates["gate_state"] = "floors"
+            retry = _parse_ts(life.get("retry_after"))
+            if (retry is None or now >= retry) and hasattr(
+                    store, "injection_labelled_rows"):
+                rows = store.injection_labelled_rows(
+                    epoch, inclusive=False, limit=5000)
+                pos = sum(1 for r in rows if r.get("outcome") == "continuation")
+                neg = len(rows) - pos
+                if (len(rows) >= MIN_FIT_ROWS and pos >= MIN_CLASS_ROWS
+                        and neg >= MIN_CLASS_ROWS):
+                    life["last_fit_attempt_ts"] = now_s
+                    train, holdout = split_70_30(rows)
+                    try:
+                        candidate = fit_gate_model(
+                            train, fitted_at=now_s, seed=GATE_SEED)
+                        metrics = evaluate_model(
+                            candidate, holdout, prior=outcome_rate(train))
+                        candidate["holdout_metrics"] = metrics
+                        if passes_fit_gate(metrics):
+                            updates["gate_model"] = dump_gate_model(candidate)
+                            updates["gate_state"] = "shadow"
+                            life["shadow_started_at"] = now_s
+                            life["recalibrating"] = False
+                            life.pop("retry_after", None)
+                        else:
+                            life["retry_after"] = (now + timedelta(
+                                seconds=_GATE_RETRY_S)).isoformat()
+                    except GateFitError as e:
+                        logger.debug("limbic: gate initial fit failed: %s", e)
+                        life["retry_after"] = (now + timedelta(
+                            seconds=_GATE_RETRY_S)).isoformat()
+        elif state == "shadow":
+            recal = bool(life.get("recalibrating"))
+            started = _parse_ts(life.get("shadow_started_at"))
+            if started is None:
+                started = now
+                life["shadow_started_at"] = now_s
+            elapsed_ok = (now - started).total_seconds() >= (
+                _GATE_SHADOW_MIN_DAYS * 86400)
+            need = _GATE_RECAL_MIN_ROWS if recal else _GATE_SHADOW_MIN_ROWS
+            graded = []
+            if elapsed_ok and hasattr(store, "injection_labelled_rows"):
+                graded = store.injection_labelled_rows(
+                    started.isoformat(), inclusive=True, limit=5000)
+            if len(graded) >= need:
+                if recal:
+                    self._gate_recalibrate(
+                        model, graded, now, life, updates)
+                else:
+                    total_ab, cont_ab = abstain_stats(model, graded)
+                    if promoted(total_ab, cont_ab, len(graded)):
+                        life["recalibrating"] = False
+                        life["recal_due_at"] = (now + timedelta(
+                            seconds=_GATE_RECAL_PERIOD_S)).isoformat()
+                        updates["gate_state"] = "learned"
+                    else:
+                        updates["gate_model"] = ""
+                        updates["gate_state"] = "floors"
+                        life["recalibrating"] = False
+                        life["retry_after"] = (now + timedelta(
+                            seconds=_GATE_RETRY_S)).isoformat()
+        elif state == "learned":
+            due = _parse_ts(life.get("recal_due_at"))
+            if due is not None and now >= due:
+                updates["gate_state"] = "shadow"
+                life["shadow_started_at"] = now_s
+                life["recalibrating"] = True
+
+        life["last_maintenance_ts"] = now_s
+        updates["gate_lifecycle"] = json.dumps(life, sort_keys=True)
+        return updates
+
+    def _gate_recalibrate(self, model: dict, graded: list[dict],
+                          now: datetime, life: dict, updates: dict) -> None:
+        """Periodic recalibration on fresh shadow rows: 70% train / 30%
+        holdout; replace only if the candidate beats the incumbent there."""
+        now_s = now.isoformat()
+        train, holdout = split_70_30(graded)
+        candidate = None
+        metrics = None
+        try:
+            candidate = fit_gate_model(train, fitted_at=now_s, seed=GATE_SEED)
+            metrics = evaluate_model(candidate, holdout,
+                                     prior=outcome_rate(train))
+            candidate["holdout_metrics"] = metrics
+        except GateFitError as e:
+            logger.debug("limbic: gate recalibration fit failed: %s", e)
+        accept = False
+        if candidate is not None and passes_fit_gate(metrics):
+            total_ab, cont_ab = abstain_stats(candidate, holdout)
+            if promoted(total_ab, cont_ab, len(holdout)):
+                accept = brier_score(candidate, holdout) < brier_score(
+                    model, holdout)
+        life["recalibrating"] = False
+        if accept:
+            updates["gate_model"] = dump_gate_model(candidate)
+            logger.info("limbic: gate recalibrated on %d fresh rows (brier %.4f)",
+                        len(graded), metrics["brier"])
+        else:
+            logger.info("limbic: gate recalibration rejected; incumbent kept")
+        # Both branches restore the applied gate (incumbent unchanged when
+        # rejected) and push the next recalibration 30d from completion.
+        updates["gate_state"] = "learned"
+        life["recal_due_at"] = (now + timedelta(
+            seconds=_GATE_RECAL_PERIOD_S)).isoformat()
+
+    def _apply_learned_gate(self, results: list[dict], query: str,
+                            session_turn: int) -> tuple[list[dict], list[dict]]:
+        """Apply the gate right after _apply_surface_budget (in place).
+
+        Shadow records p/decision without changing decisions; learned skips
+        candidates with p < 0.5 (subtract-only, safety rail keeps highest-p).
+        Returns the final results and their post-budget feature records.
+        """
+        records = _feature_records(results, query, session_turn)
+        state, model = self._gate_read_state()
+        if not results or state not in ("shadow", "learned") or model is None:
+            return results, records
+        try:
+            return self._gate_apply_state(results, records, state, model)
+        except Exception as e:
+            logger.warning("limbic: learned gate evaluation failed "
+                           "(floors this turn): %s", e)
+            return results, records
+
+    def _gate_apply_state(self, results: list[dict], records: list[dict],
+                          state: str, model: dict):
+        probs = [float(p) for p in score_matrix(model, records)]
+        if state == "shadow":
+            n_inject = 0
+            for rec, p in zip(records, probs):
+                decision = "inject" if p >= GATE_P_THRESHOLD else "abstain"
+                rec["gate_p"] = p
+                rec["gate_decision"] = decision
+                if decision == "inject":
+                    n_inject += 1
+            # Floors inject every candidate in shadow: gate "inject" agrees,
+            # gate "abstain" disagrees (counter suffix = gate decision).
+            self._bump_metric("gate_turns")
+            if n_inject:
+                self._bump_metric("gate_shadow_agree_inject", n_inject)
+            if n_inject < len(probs):
+                self._bump_metric("gate_shadow_disagree_abstain",
+                                  len(probs) - n_inject)
+            return results, records
+
+        keep = [i for i, p in enumerate(probs) if p >= GATE_P_THRESHOLD]
+        if not keep:
+            # Safety rail: never silence a non-empty post-budget list.
+            best = max(range(len(probs)), key=lambda i: (probs[i], -i))
+            keep = [best]
+        skipped = len(results) - len(keep)
+        self._bump_metric("gate_turns")
+        if skipped:
+            self._bump_metric("gate_skipped_candidates", skipped)
+        self._bump_metric("gate_injected", len(keep))
+        kept_records = []
+        for i in keep:
+            rec = dict(records[i])
+            rec["gate_p"] = probs[i]
+            rec["gate_decision"] = ("inject" if probs[i] >= GATE_P_THRESHOLD
+                                    else "abstain")
+            kept_records.append(rec)
+        results[:] = [results[i] for i in keep]
+        return results, kept_records
+
+    def _record_injection_events(self, results: list[dict], query: str,
+                                 session_id: str, session_turn: int,
+                                 ts: str,
+                                 records: list[dict] | None = None) -> list[int]:
+        """Snapshot surface-time features into injection_events (W2).
+
+        One row per surfaced fact, post-budget and pre bump_retrievals so the
+        offline fitter never reconstructs time-varying state. Fails soft.
+        """
+        if not results or self._storage is None:
+            return []
+        insert = getattr(self._storage, "insert_injection_events", None)
+        if insert is None:
+            return []
+        if records is None or len(records) != len(results):
+            records = _feature_records(results, query, session_turn)
+        events = []
+        for rec in records:
+            event = {"ts": ts, "session_id": session_id}
+            event.update(rec)
+            events.append(event)
+        try:
+            return list(insert(events))
+        except Exception:
+            return []
+
+    def _maybe_prune_injection_events(self) -> None:
+        """Prune >90d injection_events at most once per 24h (gate in _limbic_meta)."""
+        store = self._storage
+        if store is None or not hasattr(store, "prune_injection_events"):
+            return
+        try:
+            now = time.time()
+            try:
+                last = float(store.get_meta("injection_events_pruned_at", "0") or 0)
+            except Exception:
+                last = 0.0
+            if now - last < self._PRUNE_INJECTION_INTERVAL_S:
+                return
+            cutoff = (datetime.now(timezone.utc)
+                      - timedelta(days=self._INJECTION_RETENTION_DAYS)).isoformat()
+            store.prune_injection_events(cutoff)
+            store.set_meta("injection_events_pruned_at", str(now))
+        except Exception:
+            pass
+
+    def injection_report(self, days: int = 30) -> dict:
+        """Aggregate injection_events over the last `days` (read side, W2).
+
+        Outcome labels are behavioural proxies, not ground truth, and the
+        report returns class counts for all four:
+          - 'continuation' (overlap > 0.3, no correction cue) is the useful proxy
+          - 'correction' (correction cue + overlap > 0.3) is the harmful proxy
+            (it also imposes a trust penalty in _evaluate_trust_signals)
+          - 'unused' conflates topic shifts with non-use — a weak negative
+          - unresolved rows (outcome NULL) are abandoned sessions, not negatives
+
+        Includes mean overlap, relevance/trust band breakdowns, gate
+        availability, and the per-turn denominators from recall_metrics.
+        """
+        store = self._storage
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        stats = (store.injection_event_stats(cutoff)
+                 if store is not None and hasattr(store, "injection_event_stats")
+                 else {})
+        try:
+            metrics = store.get_metrics() if store is not None else {}
+        except Exception:
+            metrics = {}
+        outcomes = {"continuation": 0, "correction": 0, "unused": 0, "unresolved": 0}
+        for k, v in (stats.get("outcomes") or {}).items():
+            if k in outcomes:
+                outcomes[k] = int(v)
+        return {
+            "days": days,
+            "events": int(stats.get("events", 0)),
+            "outcomes": outcomes,
+            "mean_overlap": stats.get("mean_overlap"),
+            "by_relevance": stats.get("by_relevance", []),
+            "by_trust": stats.get("by_trust", []),
+            "gate": stats.get("gate", {}),
+            "turns": {k: int((metrics or {}).get(k, 0)) for k in (
+                "prefetch_turns", "prefetch_abstained", "facts_injected",
+                "recall_turns", "recall_abstained")},
+            "labels": ("behavioural proxies, not ground truth: continuation = "
+                       "useful proxy; correction = harmful proxy (also a trust "
+                       "penalty); unused = weak negative; unresolved = abandoned session"),
+        }
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Called before each LLM call. Returns context block or empty string."""
         if not self._initialised:
@@ -1699,6 +2260,16 @@ class LimbicMemoryProvider(MemoryProvider):
         if uid is None:
             logger.warning("limbic: prefetch skipped — no user_id (session=%s)", session_id)
             return ""
+
+        # W2 retention prune runs before any abstain return so abstain-only
+        # profiles still prune. Counters let a report know the denominator
+        # even on turns where nothing surfaces.
+        self._maybe_prune_injection_events()
+        # W5 automatic gate lifecycle: runs before any abstain return so
+        # abstain-only profiles still advance floors/shadow/recalibration.
+        self._maybe_gate_maintenance()
+        self._bump_metric("prefetch_turns")
+        session_turn = self._next_session_turn(session_id)
 
         # Step 1: Evaluate trust signals from previous turn
         self._evaluate_trust_signals(query, session_id)
@@ -1717,7 +2288,32 @@ class LimbicMemoryProvider(MemoryProvider):
             if top_rel < trust.get("recall_confidence_floor"):
                 logger.info("limbic: prefetch abstained (top relevance %.3f < %.3f)",
                             top_rel, trust.get("recall_confidence_floor"))
+                self._bump_metric("prefetch_abstained")
                 return ""
+
+        # Already-known suppression: drop facts surfaced in the last K
+        # prefetches of this session BEFORE the budget, so the next-ranked
+        # fact fills the freed slot. Separate structure from _session_buffer
+        # (trust-signal state); suppressed facts are not recalled, so they
+        # get no retrieval/trust change and no telemetry row.
+        supp = getattr(self, "_suppression_index", None)
+        if supp is None:
+            self._suppression_index = supp = {}
+        with self._session_lock:
+            index = supp.get(session_id) or {}
+            if index:
+                for fid in [f for f, s in index.items()
+                            if session_turn - s >= SUPPRESSION_TURNS]:
+                    del index[fid]
+                if not index:
+                    supp.pop(session_id, None)
+            known = set(index)
+        if known:
+            kept = [r for r in results if r.get("fact_id") not in known]
+            n_suppressed = len(results) - len(kept)
+            if n_suppressed:
+                self._bump_metric("already_known_suppressed", n_suppressed)
+            results = kept
 
         # Surface budget: rank-ordered hard cap on surfaced tokens, cut
         # BEFORE retrieval metadata — a fact the budget kept dark was not
@@ -1726,6 +2322,22 @@ class LimbicMemoryProvider(MemoryProvider):
         # keeps the composite-order head, but under mixed trust the fact
         # the guard gated on (max relevance) is not necessarily the head.
         results = _apply_surface_budget(results)
+        # W5 learned silence gate: placed immediately after the surface budget
+        # and before suppression index / retrieval bumps / event rows /
+        # _session_buffer / formatting (skipped facts leave no trace).
+        results, feature_records = self._apply_learned_gate(
+            results, query, session_turn)
+        if results:
+            with self._session_lock:
+                if session_id not in supp and len(supp) >= self._MAX_SESSIONS:
+                    supp.pop(next(iter(supp)))
+                idx = supp.setdefault(session_id, {})
+                for fact in results:
+                    fid = fact.get("fact_id")
+                    if fid is not None:
+                        idx[fid] = session_turn
+        if not results:
+            self._bump_metric("prefetch_abstained")
 
         logger.info("limbic: prefetch user=%s results=%d", uid, len(results))
 
@@ -1738,6 +2350,14 @@ class LimbicMemoryProvider(MemoryProvider):
         # last_retrieved still update: maturation needs the former, the
         # decay clock resets only on genuine surfacing.
         now_iso = _now_iso()
+
+        # W2 injection-usefulness telemetry: one row per surfaced fact,
+        # features snapshotted post-budget and before bump_retrievals.
+        event_ids = self._record_injection_events(results, query, session_id,
+                                                  session_turn, now_iso,
+                                                  records=feature_records)
+        if results:
+            self._bump_metric("facts_injected", len(results))
 
         injected_ids = []
         for fact in results:
@@ -1783,7 +2403,10 @@ class LimbicMemoryProvider(MemoryProvider):
         with self._session_lock:
             if len(self._session_buffer) >= self._MAX_SESSIONS:
                 self._session_buffer.pop(next(iter(self._session_buffer)))
-            self._session_buffer[session_id] = list(injected_ids)
+            self._session_buffer[session_id] = [
+                {"fact_id": fid, "event_id": event_ids[i] if i < len(event_ids) else None}
+                for i, fid in enumerate(injected_ids)
+            ]
 
         # Step 4b: REMOVED (L2, plan 2026-10-24) — atrophy marking lives solely
         # in `_apply_temporal_decay`'s full-scan loop, which sees every fact of
@@ -1844,26 +2467,34 @@ class LimbicMemoryProvider(MemoryProvider):
     # ── Trust signals (Amygdala feedback) ──────────────────────────
 
     def _evaluate_trust_signals(self, user_message: str, session_id: str):
-        """Evaluate continuation/correction signals on previously injected facts."""
+        """Evaluate continuation/correction signals on previously injected facts.
+
+        Pops the session buffer so repeated prefetches without a new injection
+        neither rewrite the W2 outcome row nor re-apply the trust delta.
+        """
         with self._session_lock:
-            last_injected = self._session_buffer.get(session_id, [])
+            last_injected = self._session_buffer.pop(session_id, [])
 
         if not last_injected:
             return
 
         is_correction = self._trust.is_correction(user_message)
+        upd = getattr(self._storage, "update_injection_outcome", None)
 
         for entry in last_injected:
             # Handle both old format (int) and new format (dict)
             fact_id = entry.get("fact_id") if isinstance(entry, dict) else entry
+            event_id = entry.get("event_id") if isinstance(entry, dict) else None
 
             fact = self._storage.get(fact_id)
             if not fact:
                 continue
 
             overlap = self._trust.text_overlap(fact.get("content", ""), user_message)
+            outcome = "unused"
 
             if is_correction and overlap > 0.3:
+                outcome = "correction"
                 # Regex-based correction — devalue trust (same correction floor
                 # as the NLI dock: sibling paths inherit the bound, not the fix)
                 old = fact.get("trust_score", 0.5)
@@ -1878,11 +2509,19 @@ class LimbicMemoryProvider(MemoryProvider):
                     created_at=fact.get("created_at"),
                 )
             elif overlap > 0.3:
+                outcome = "continuation"
                 # Continuation — reinforce trust
                 new_trust = min(1.0, fact.get("trust_score", 0.5) +
                                self._trust.continuation_boost_value())
                 self._storage.update(fact_id, trust_score=new_trust)
                 self._trust.record_signal(fact_id, was_continuation=True, was_correction=False)
+
+            # W2 side-write: once-only outcome, never part of the trust math.
+            if event_id is not None and upd is not None:
+                try:
+                    upd(event_id, outcome, overlap)
+                except Exception:
+                    pass
 
     # ── Reconsolidation (write-time NLI, in remember()) ────────────────
     #
@@ -2232,7 +2871,7 @@ class LimbicMemoryProvider(MemoryProvider):
             value = user_profile.get(field)
             if value:
                 content = template.format(value=value)
-                self.remember(content, user_id=user_id)
+                self.remember(content, user_id=user_id, origin="seed")
 
         logger.info("limbic: seeded baseline identity for user=%s (%d facts)", user_id, len(seed_fields))
 
@@ -2367,7 +3006,7 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def seed(self, user_id: str, content: str) -> dict:
         """Operator-initiated seeding without conversation."""
-        return self.remember(content, user_id=user_id)
+        return self.remember(content, user_id=user_id, origin="seed")
 
     def _embedder_stamp_text(self) -> str:
         """Human-readable running-embedder identity for stats."""
@@ -2376,6 +3015,19 @@ class LimbicMemoryProvider(MemoryProvider):
             return f"{EMBEDDING_MODEL_NAME} ({EMBEDDING_DIMS}d)"
         except Exception:
             return "bundled-onnx"
+
+    def write_origins(self) -> dict:
+        """Per-profile write-origin report (W1): facts per origin, the share
+        ever retrieved, and average trust. Rows with NULL origin (written
+        before attribution shipped) report as 'unknown'."""
+        if not self._storage:
+            return {"error": "Not initialised"}
+        stats_fn = getattr(self._storage, "origin_stats", None)
+        origins = stats_fn() if stats_fn is not None else []
+        return {
+            "origins": origins,
+            "total_facts": sum(o["facts"] for o in origins),
+        }
 
     def stats(self, user_id: str | None = None) -> dict:
         """Analytical self-evaluation — query the store for performance metrics.
@@ -2407,6 +3059,8 @@ class LimbicMemoryProvider(MemoryProvider):
                     "faded": faded,
                     "atrophy_marked": atrophy_marked,
                     "atrophy_swept": self._atrophy_swept_count,
+                    "write_metrics": self._write_metrics(),
+                    "write_origins": self.write_origins().get("origins", []),
                     "embedder": self._embedder_stamp_text(),
                     "stale_embedder": self._embedder_stale,
                     "entity_extraction": {
@@ -2428,6 +3082,8 @@ class LimbicMemoryProvider(MemoryProvider):
                 return {
                     "total_facts": total,
                     "users": per_user,
+                    "write_metrics": self._write_metrics(),
+                    "write_origins": self.write_origins().get("origins", []),
                     "embedder": self._embedder_stamp_text(),
                     "stale_embedder": self._embedder_stale,
                     "entity_extraction": {
@@ -2496,26 +3152,41 @@ class LimbicMemoryProvider(MemoryProvider):
         if not uid or uid == "general":
             return ""
 
-        # Extract user and assistant utterances from messages about to be compressed
-        extracted = []
+        # Extract user and assistant utterances from messages about to be compressed.
+        # Candidates stay (role, text) pairs so admission filters run before the
+        # [:3] slice — a skipped candidate never consumes a slot (W1).
+        candidates: list[tuple[str, str]] = []
         for msg in messages:
             role = msg.get("role", "")
             content = msg.get("content", "")
-            if not content or len(content) < 20:
+            if not isinstance(content, str) or not content or len(content) < 20:
                 continue
             if role == "user":
+                stripped = content.strip()
                 # Skip commands, URLs, one-word responses
-                if content.startswith(("/", "http", "!")) or len(content.split()) < 3:
+                if stripped.startswith(("/", "http", "!")) or len(stripped.split()) < 3:
                     continue
-                extracted.append(content)
+                # Admission filters (W1): host scaffold, oversize turns (skip,
+                # never truncate), and bare questions/requests or unmarked chat.
+                if stripped.startswith(("[", "# ", "Continue from the compressed")):
+                    self._bump_metric("write_rejected_scaffold")
+                    continue
+                if len(stripped) > 300:
+                    self._bump_metric("write_rejected_length")
+                    continue
+                if (not self._has_durable_marker(stripped)
+                        or not self._is_third_person_statement(stripped)):
+                    self._bump_metric("write_rejected_non_memory")
+                    continue
+                candidates.append(("user", stripped))
             elif role == "assistant" and msg.get("tool_calls"):
                 # Assistant tool results may contain valuable findings
                 for tc in msg["tool_calls"]:
                     result = tc.get("result", "")
                     if result and len(result) > 50:
-                        extracted.append(result[:500])  # cap length
+                        candidates.append(("assistant", result[:500]))  # cap length
 
-        for item in extracted[:3]:  # limit auto-extraction to 3 per compression
+        for role, item in candidates[:3]:  # limit auto-extraction to 3 per compression
             # Skip if too similar to existing facts (light dedup)
             try:
                 existing = self._storage.search(
@@ -2524,10 +3195,11 @@ class LimbicMemoryProvider(MemoryProvider):
                     limit=1,
                 )
                 if existing and existing[0].get("score", 0) > 0.80:
+                    self._bump_metric("write_dedup")
                     continue  # near-duplicate, skip
             except Exception:
                 pass
-            self.remember(item, user_id=uid)
+            self.remember(item, user_id=uid, origin="compaction")
 
         return ""
 
@@ -2551,7 +3223,7 @@ class LimbicMemoryProvider(MemoryProvider):
             uid = metadata.get("user_id", "general") if metadata else "general"
 
         if action in ("add", "replace"):
-            self.remember(content, user_id=uid)
+            self.remember(content, user_id=uid, origin="mirror")
         elif action == "remove":
             # Best-effort delete — was a no-op before 2026-08-29, which is how
             # failed cleanups degraded into "Correction: ..." garbage facts.

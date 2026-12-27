@@ -119,7 +119,7 @@ def test_ceiling_overrides_contradiction_label(tmp_path):
     assert store._db.execute(FACT_COUNT).fetchone()[0] == 1          # one retained
     assert p._nli.calls == 1            # label consulted once — for the flag
     assert second["contradicted_ids"] == [first["fact_id"]]          # flag recorded
-    assert store.get(first["fact_id"])["trust_score"] == 0.5          # bare verdict docks nothing
+    assert store.get(first["fact_id"])["trust_score"] == 0.52         # bare verdict docks nothing; W1 dedupe reinforces +0.02
     assert store.count_open_contradictions("grace") == 0              # no link pair
 
 
@@ -139,7 +139,7 @@ def test_ceiling_correction_cue_demotes_target(tmp_path):
     assert second["status"] == "deduplicated"
     assert second["fact_id"] == first["fact_id"]
     assert store._db.execute(FACT_COUNT).fetchone()[0] == 1           # still one fact
-    assert store.get(first["fact_id"])["trust_score"] == expected     # demoted
+    assert store.get(first["fact_id"])["trust_score"] == expected + 0.02  # demoted, then W1 dedupe reinforcement
     assert store.count_open_contradictions("grace") == 0               # still no link pair
 
 

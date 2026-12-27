@@ -32,6 +32,14 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 - Atrophies and purges stale memories
 - Attributes memories to a user in multi-user setups
 
+**Since 1.0:**
+
+- **Knows where a memory came from** — every stored fact carries `origin` (`tool`, `archive`, `mirror`, `compaction`, `seed`), so a write path can be audited instead of guessed.
+- **Keeps a receipt for every injection** — one row per surfaced fact in `injection_events` (features at surface time, outcome on the next turn; ids and numbers only, 90-day retention), read back with `injection_report()`.
+- **Doesn't repeat itself** — a fact surfaced in this session stays out of the next 4 turns (`SUPPRESSION_TURNS = 4`), so the next-ranked fact takes the slot.
+- **Learns when to stay quiet** — a per-profile silence gate traces its own history and starts skipping low-value injections on its own: floors → shadow → learned → monthly recalibration. No activation step, no shipped model, no LLM.
+- No new `limbic.yaml` keys: every threshold is a fixed constant. Query composition is deferred — see [SPEC.md](./SPEC.md).
+
 **Research foundations:** [HippoRAG](https://arxiv.org/abs/2405.14831) (NeurIPS 2024), Human-Inspired Memory Architecture (Microsoft 2026), StructMemEval, HEMA — see [SPEC.md](./SPEC.md) for details.
 
 ---
