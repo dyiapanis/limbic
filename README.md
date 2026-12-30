@@ -38,7 +38,7 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 - **Keeps a receipt for every injection** — one row per surfaced fact in `injection_events` (features at surface time, outcome on the next turn; ids and numbers only, 90-day retention), read back with `injection_report()`.
 - **Doesn't repeat itself** — a fact surfaced in this session stays out of the next 4 turns (`SUPPRESSION_TURNS = 4`), so the next-ranked fact takes the slot.
 - **Learns when to stay quiet** — a per-profile silence gate traces its own history and starts skipping low-value injections on its own: floors → shadow → learned → monthly recalibration. No activation step, no shipped model, no LLM.
-- Defaults do the work: provenance, telemetry, suppression and the silence gate use fixed internal thresholds; `query_mode` is the only optional retrieval setting — see [SPEC.md](./SPEC.md).
+- No memory-tuning knobs: write provenance, injection telemetry, suppression and the silence gate run with fixed internal thresholds — see [SPEC.md](./SPEC.md).
 
 **Research foundations:** [HippoRAG](https://arxiv.org/abs/2405.14831) (NeurIPS 2024), Human-Inspired Memory Architecture (Microsoft 2026), StructMemEval, HEMA — see [SPEC.md](./SPEC.md) for details.
 
@@ -96,7 +96,6 @@ memory:
 ```yaml
 languages: [en]    # entity-extraction languages (YAML list)
 facts_per_turn: 20 # max facts surfaced per turn
-query_mode: user   # user | user+tail (append recent turns to the retrieval query)
 ```
 
 Multilingual defaults to English (`en`). To add more:

@@ -81,11 +81,6 @@ _GATE_SHADOW_MIN_ROWS = 300
 _GATE_RECAL_MIN_ROWS = 600
 _GATE_RECAL_PERIOD_S = 30 * 24 * 3600
 
-# W3 query composition: opt-in conversation tail for retrieval queries.
-_QUERY_TAIL_TURNS = 2
-_QUERY_TAIL_TEXT_CHARS = 300
-_QUERY_TAIL_TOTAL_CHARS = 600
-
 
 def _parse_ts(value) -> datetime | None:
     """Parse a stored ISO timestamp (or datetime) to aware UTC; None if bad."""
@@ -264,7 +259,6 @@ class LimbicMemoryProvider(MemoryProvider):
         self._session_buffer: dict[str, list] = {}  # session_id → last injected fact refs
         self._session_turns: dict[str, int] = {}  # session_id → prefetch sequence number
         self._suppression_index: dict[str, dict[int, int]] = {}  # session_id → {fact_id: surfaced seq}
-        self._query_tails: dict[str, list[tuple[str, str]]] = {}  # session_id → completed turns
         self._session_guardian_of: dict[str, list[str]] = {}  # session_id → guarded users
         self._session_display_name: dict[str, str] = {}  # session_id → display name
         self._session_scope: dict[str, str] = {}  # session_id → scope (adult/child)
@@ -2256,14 +2250,6 @@ class LimbicMemoryProvider(MemoryProvider):
                        "penalty); unused = weak negative; unresolved = abandoned session"),
         }
 
-    def _query_tail_text(self, session_id: str) -> str:
-        with self._session_lock:
-            ring = self._query_tails.get(session_id)
-            if not ring:
-                return ""
-            tail = "\n".join(f"{u}\n{a}" for u, a in ring)
-        return tail[-_QUERY_TAIL_TOTAL_CHARS:]
-
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Called before each LLM call. Returns context block or empty string."""
         if not self._initialised:
@@ -2289,12 +2275,7 @@ class LimbicMemoryProvider(MemoryProvider):
         self._evaluate_trust_signals(query, session_id)
 
         # Step 2: Search
-        search_query = query
-        if self._config.get("query_mode", "user") == "user+tail":
-            tail = self._query_tail_text(session_id)
-            if tail:
-                search_query = f"{query}\n{tail}"
-        results = self._search(search_query, uid, session_id=session_id, user_message=query)
+        results = self._search(query, uid, session_id=session_id, user_message=query)
 
         # Top-confidence guard (same defect class as the recall gate): if even
         # the best fact's relevance (cosine) can't clear recall_confidence_floor,
@@ -3266,21 +3247,9 @@ class LimbicMemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *,
                   session_id: str = "", messages: list | None = None) -> None:
-        """Called after each turn. Trust signals are evaluated on the NEXT
-        turn's prefetch; query_mode=user+tail records a bounded turn ring."""
-        if self._config.get("query_mode", "user") != "user+tail":
-            return
-        u = str(user_content or "")[:_QUERY_TAIL_TEXT_CHARS]
-        a = str(assistant_content or "")[:_QUERY_TAIL_TEXT_CHARS]
-        if not (u or a):
-            return
-        with self._session_lock:
-            if session_id not in self._query_tails and len(self._query_tails) >= self._MAX_SESSIONS:
-                self._query_tails.pop(next(iter(self._query_tails)))
-            ring = self._query_tails.setdefault(session_id, [])
-            ring.append((u, a))
-            if len(ring) > _QUERY_TAIL_TURNS:
-                del ring[:-_QUERY_TAIL_TURNS]
+        """Called after each turn. Non-blocking — no-op for Limbic.
+        Trust signals are evaluated on the NEXT turn's prefetch."""
+        pass
 
     def system_prompt_block(self) -> str:
         """Static provider info for system prompt.

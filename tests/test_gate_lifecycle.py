@@ -819,7 +819,7 @@ def test_no_new_config_keys_or_gate_tables(tmp_path):
     p = _provider(tmp_path)
     assert gate.GATE_P_THRESHOLD == 0.5
     forbidden = ("gate_state", "gate_model", "gate_lifecycle", "gate_mode",
-                 "suppression_turns", "gate_threshold",
+                 "query_mode", "suppression_turns", "gate_threshold",
                  "learned_gate", "gate_enabled")
     assert not [k for k in p._config.keys() if k.lower() in forbidden]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
