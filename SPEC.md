@@ -1,6 +1,6 @@
 # Limbic — Opaque Memory System Specification
 
-**Version 1.0.0** · Author: D Yiapanis · License: MIT
+**Version 1.1.0** · Author: D Yiapanis · License: MIT
 
 ## Overview
 
@@ -1217,7 +1217,7 @@ Concurrent sessions: session-keyed user_id cache with threading.Lock.
 ```yaml
 # plugin.yaml
 name: limbic
-version: 1.0.0
+version: 1.1.0
 description: "Self-organising memory system. Opaque, adaptive, self-contained. Modelled on the biological limbic system."
 author: "D Yiapanis"
 kind: exclusive
