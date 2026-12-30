@@ -1,5 +1,5 @@
 name: limbic
-version: 1.0.0
+version: 1.1.0
 description: "Self-organising memory system. Opaque, adaptive, self-contained. Modelled on the biological limbic system."
 author: "D Yiapanis"
 kind: exclusive

@@ -38,7 +38,7 @@ The agent sees three tools (`remember`, `recall`, `forget`). The operator sees o
 - **Keeps a receipt for every injection** — one row per surfaced fact in `injection_events` (features at surface time, outcome on the next turn; ids and numbers only, 90-day retention), read back with `injection_report()`.
 - **Doesn't repeat itself** — a fact surfaced in this session stays out of the next 4 turns (`SUPPRESSION_TURNS = 4`), so the next-ranked fact takes the slot.
 - **Learns when to stay quiet** — a per-profile silence gate traces its own history and starts skipping low-value injections on its own: floors → shadow → learned → monthly recalibration. No activation step, no shipped model, no LLM.
-- No memory-tuning knobs: write provenance, injection telemetry, suppression and the silence gate run with fixed internal thresholds — see [SPEC.md](./SPEC.md).
+- Defaults do the work: provenance, telemetry, suppression and the silence gate use fixed internal thresholds; `query_mode` is the only optional retrieval setting — see [SPEC.md](./SPEC.md).
 
 **Research foundations:** [HippoRAG](https://arxiv.org/abs/2405.14831) (NeurIPS 2024), Human-Inspired Memory Architecture (Microsoft 2026), StructMemEval, HEMA — see [SPEC.md](./SPEC.md) for details.
 
@@ -96,6 +96,7 @@ memory:
 ```yaml
 languages: [en]    # entity-extraction languages (YAML list)
 facts_per_turn: 20 # max facts surfaced per turn
+query_mode: user   # user | user+tail (append recent turns to the retrieval query)
 ```
 
 Multilingual defaults to English (`en`). To add more:
@@ -191,15 +192,12 @@ python3 ~/.hermes/plugins/limbic/reindex.py --all
 
 See [SPEC.md](./SPEC.md) for the full architecture — data model, lifecycle mechanisms, trust adaptation, retrieval pipeline, atrophy, and roadmap. See [FAQ.md](./FAQ.md) for common follow-up questions.
 
-## Hardware Requirements
+## System Requirements
 
-Hermes Agent runs at ~1 GB RAM / 1 CPU / 500 MB disk **per gateway process** — on the multiplex gateway one process serves many profiles, so base RAM does not scale per profile (measured: ~2.2 GB resident on a 16-core/13 GB host with 8 profiles in one process, before memory models load). Limbic adds:
+Limbic runs inside Hermes Agent and needs no GPU.
 
-- **RAM — paid once per running Hermes, no matter how many agents or profiles:** the model engines are loaded once and every agent and profile reuses them. Arctic embedder ~700 MB in RAM (570 MB int8 on disk), loaded on the first memory call; NLI contradiction gate ~430 MB, loaded by the first contradiction check; spaCy library stack ~565 MB, when the first entity extraction runs. Adding agents or profiles does not repeat any of these.
-- **RAM — per profile with active memory:** a lean entity-extraction pipeline (~50 MB, tok2vec + ner only), its SQLite cache, and `limbic.db` growth (a few MB per 1,000 memories), created on that profile's first memory write.
+- **Base (single profile):** about **3 GB RAM**, **2 CPU cores recommended**, and **~1 GB disk** for the shared model cache. Memory engines load on first use.
+- **Each subsequent profile:** adds about **50 MB RAM** plus its `limbic.db` — a few MB per 1,000 memories. Model engines and caches are shared across all profiles in the same Hermes gateway.
+- **Platforms:** Linux, macOS, and Windows (Python 3.11+).
 
-**Worked example:** single Hermes install with memory fully exercised (embedder + NLI + NER all loaded): ~1 GB Hermes base + ~1.7 GB shared model stack + ~50 MB × active profiles → about **2.75 GB for one profile**, and the same ~2.75 GB for one profile running ten subagents — agent count does not move the number.
-- **Disk (shared):** ~1 GB model cache, downloaded once for ALL profiles (Arctic int8 ~570 MB + NLI ~430 MB). The English NER pipeline ships inside the plugin (~15 MB, no download). Per profile, the only growth is `limbic.db` — a few MB per 1,000 memories.
-- **CPU (shared):** 2 cores recommended. Embedding is ~17–19 ms int8 ONNX on CPU (measured on a minimalist non-GPU server); the NLI gate runs at write time only. No GPU.
-
-See SPEC.md §Performance budget / §Scale projections for measured numbers.
+See [SPEC.md](./SPEC.md) for performance and scaling details.
